@@ -13,8 +13,22 @@ if(WIN32)
     set(CMAKE_WIN32_EXECUTABLE ON)
 endif()
 
+# 图标先从 logo.ico 的实际解码像素重新生成，避免直接嵌入不一致的 ICO 帧。
+add_executable(icon_builder EXCLUDE_FROM_ALL icon_builder.cpp)
+target_link_libraries(icon_builder gdiplus)
+set(GENERATED_APP_ICON ${CMAKE_CURRENT_SOURCE_DIR}/.generated_app_icon.ico)
+add_custom_command(
+    OUTPUT ${GENERATED_APP_ICON}
+    COMMAND icon_builder ${CMAKE_CURRENT_SOURCE_DIR}/logo.ico ${GENERATED_APP_ICON}
+    DEPENDS icon_builder icon_builder.cpp logo.ico
+    VERBATIM
+)
+add_custom_target(app_icon ALL DEPENDS ${GENERATED_APP_ICON})
+
 # 主程序逻辑与 UI 外壳分离，便于继续扩展面板和主题。
 add_executable(crosshair WIN32 crosshair.cpp ui_shell.cpp image_analysis.cpp preset_store.cpp crosshair.rc)
+add_dependencies(crosshair app_icon)
+set_source_files_properties(crosshair.rc PROPERTIES OBJECT_DEPENDS ${GENERATED_APP_ICON})
 
 # 链接 Windows 库
 if(WIN32)
@@ -31,6 +45,8 @@ if(WIN32)
 endif()
 
 if(MINGW)
+    target_link_options(icon_builder PRIVATE -municode)
+    target_link_options(icon_builder PRIVATE -static -static-libgcc -static-libstdc++)
     target_compile_options(crosshair PRIVATE -O2 -ffunction-sections -fdata-sections)
     target_link_options(crosshair PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--gc-sections)
 endif()

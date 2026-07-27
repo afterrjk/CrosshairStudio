@@ -40,6 +40,7 @@ enum class IconId {
     Eye,
     Target,
     Add,
+    Import,
     Remove,
     Delete,
     Reset,
@@ -48,6 +49,7 @@ enum class IconId {
     Apply,
     Rename,
     Check,
+    Close,
 };
 
 extern const wchar_t* FONT;

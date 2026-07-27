@@ -26,7 +26,7 @@ Color ACCENT_SOFT;
 Color DANGER;
 int RADIUS = 6;
 
-static ThemeId g_theme = ThemeId::Tech;
+static ThemeId g_theme = ThemeId::Light;
 static Color g_customTop(255, 28, 35, 48);
 static Color g_customSidebar(255, 13, 17, 24);
 static Color g_customBody(255, 20, 26, 35);
@@ -231,7 +231,7 @@ ShellLayout GetShellLayout(HWND hwnd, bool fullscreen) {
     layout.header = {SIDEBAR_WIDTH, 0, client.right, HEADER_HEIGHT};
     layout.content = {SIDEBAR_WIDTH + 20, HEADER_HEIGHT + 16, client.right - 20, client.bottom - 18};
     for (int i = 0; i < 4; ++i) {
-        int top = 86 + i * 62;
+        int top = 20 + i * 62;
         layout.nav[i] = {10, top, SIDEBAR_WIDTH - 10, top + 50};
     }
     layout.settings = {10, std::max(342L, client.bottom - 66), SIDEBAR_WIDTH - 10,
@@ -330,6 +330,14 @@ void DrawIcon(Graphics& graphics, IconId icon, const RECT& rect, const Color& co
             graphics.DrawLine(&pen, x + w / 2, y + 5, x + w / 2, y + h - 5);
             graphics.DrawLine(&pen, x + 5, y + h / 2, x + w - 5, y + h / 2);
             break;
+        case IconId::Import:
+            graphics.DrawLine(&pen, x + w / 2, y + 3, x + w / 2, y + 15);
+            graphics.DrawLine(&pen, x + w / 2, y + 15, x + 7, y + 10);
+            graphics.DrawLine(&pen, x + w / 2, y + 15, x + w - 7, y + 10);
+            graphics.DrawLine(&pen, x + 4, y + 17, x + 4, y + h - 3);
+            graphics.DrawLine(&pen, x + 4, y + h - 3, x + w - 4, y + h - 3);
+            graphics.DrawLine(&pen, x + w - 4, y + h - 3, x + w - 4, y + 17);
+            break;
         case IconId::Remove:
             graphics.DrawLine(&pen, x + 5, y + h / 2, x + w - 5, y + h / 2);
             break;
@@ -368,6 +376,10 @@ void DrawIcon(Graphics& graphics, IconId icon, const RECT& rect, const Color& co
             graphics.DrawLine(&pen, x + 15, y + 5, x + 19, y + 9);
             graphics.DrawLine(&pen, x + 4, y + 20, x + 9, y + 19);
             break;
+        case IconId::Close:
+            graphics.DrawLine(&pen, x + 6, y + 6, x + w - 6, y + h - 6);
+            graphics.DrawLine(&pen, x + w - 6, y + 6, x + 6, y + h - 6);
+            break;
     }
 }
 
@@ -390,8 +402,6 @@ void DrawSidebar(Graphics& graphics, const ShellLayout& layout, PanelId activePa
     graphics.DrawLine(&divider, (INT)layout.sidebar.right - 1, 0,
         (INT)layout.sidebar.right - 1, (INT)layout.sidebar.bottom);
 
-    RECT logo = {18, 20, 54, 56};
-    DrawIcon(graphics, IconId::Target, logo, ACCENT, 2.0f);
     const IconId icons[4] = {IconId::Editor, IconId::Calibration, IconId::Library, IconId::Presets};
     for (int i = 0; i < 4; ++i) {
         bool selected = static_cast<int>(activePanel) == i;
@@ -421,7 +431,7 @@ void DrawSidebar(Graphics& graphics, const ShellLayout& layout, PanelId activePa
 }
 
 struct ThemeInitializer {
-    ThemeInitializer() { ApplyTheme(ThemeId::Tech); }
+    ThemeInitializer() { ApplyTheme(ThemeId::Light); }
 } g_themeInitializer;
 
 }  // namespace UI

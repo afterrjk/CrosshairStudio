@@ -45,6 +45,8 @@ namespace fs = std::filesystem;
 
 // 全局变量
 HINSTANCE g_hInst = nullptr;
+HICON g_hAppIcon = nullptr;
+HICON g_hAppIconSmall = nullptr;
 HWND g_hwndCrosshair = nullptr;
 HWND g_hwndCenterDot = nullptr;
 NOTIFYICONDATA g_nid = {0};
@@ -533,6 +535,16 @@ RECT g_calibrationWindowedRect = {};
 DWORD g_calibrationWindowedStyle = 0;
 int g_calibrationDraggingRow = -1;
 int g_calibrationLayerScroll = 0;
+RECT g_fullscreenParameterPanel = {};
+RECT g_fullscreenLayerPanel = {};
+RECT g_fullscreenAddPanel = {};
+bool g_fullscreenParameterPanelVisible = true;
+bool g_fullscreenLayerPanelVisible = true;
+bool g_fullscreenAddPanelVisible = false;
+bool g_fullscreenPanelLayoutInitialized = false;
+int g_fullscreenDraggingPanel = 0;
+POINT g_fullscreenPanelDragOffset = {};
+int g_fullscreenAddScroll = 0;
 int g_embeddedPreviewWidth = 320;
 bool g_draggingPreviewSplitter = false;
 HDC g_pixelPreviewBufferDC = nullptr;
@@ -677,6 +689,7 @@ void LoadConfig();
 std::wstring GetGroupName(const std::wstring& name);
 std::wstring GetResourceDir();  // 获取resource目录的绝对路径
 HICON CreateIconFromImage(Image* img);
+HICON CreateSizedIconFromImage(Image* img, int size);
 void CreatePreviewWindow();
 void ShowPreviewWindow();
 void HidePreviewWindow();
@@ -690,9 +703,12 @@ void PaintLibraryWindow(Graphics& graphics, HWND hwnd);
 void PaintPresetManager(Graphics& graphics, HWND hwnd);
 int HitLibraryItem(HWND hwnd, int x, int y);
 bool HandleLibraryCategoryClick(HWND hwnd, int x, int y);
+bool HandleLibraryImportClick(HWND hwnd, int x, int y);
+bool ChooseAndImportCustomCrosshairs(HWND owner);
+void HandleCustomCrosshairDrop(HWND owner, HDROP drop);
 void RefreshPresetManager();
 bool HandleCalibrationMouseDown(HWND hwnd, int x, int y);
-bool HandleCalibrationMouseMove(HWND hwnd, int x);
+bool HandleCalibrationMouseMove(HWND hwnd, int x, int y);
 bool HandleCalibrationMouseUp(HWND hwnd);
 bool HandleCalibrationMouseWheel(HWND hwnd, int delta);
 bool HandleSettingsMouseDown(HWND hwnd, int x, int y);
@@ -878,43 +894,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
     
     // 加载程序图标
-    HICON hAppIcon = nullptr;
-    HICON hAppIconSmall = nullptr;
-    
     // 优先从资源文件加载嵌入的图标（让exe文件本身显示图标）
-    hAppIcon = (HICON)LoadImage(hInstance, MAKEINTRESOURCE(IDI_MAINICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
-    hAppIconSmall = (HICON)LoadImage(hInstance, MAKEINTRESOURCE(IDI_MAINICON), IMAGE_ICON, 16, 16, 0);
+    g_hAppIcon = (HICON)LoadImage(hInstance, MAKEINTRESOURCE(IDI_MAINICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    g_hAppIconSmall = (HICON)LoadImage(hInstance, MAKEINTRESOURCE(IDI_MAINICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     
-    // 如果从资源加载失败，尝试从文件系统加载
-    if (!hAppIcon) {
-        // 优先尝试加载 logo.ico
-        if (fs::exists(L"logo.ico")) {
-            hAppIcon = (HICON)LoadImage(nullptr, L"logo.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-            hAppIconSmall = (HICON)LoadImage(nullptr, L"logo.ico", IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
-        }
-        // 如果 ico 不存在，尝试从 logo.png 创建图标
-        else if (fs::exists(L"logo.png")) {
-            Image* logoImg = Image::FromFile(L"logo.png");
-            if (logoImg && logoImg->GetLastStatus() == Ok) {
-                hAppIcon = CreateIconFromImage(logoImg);
-                // 创建小图标（16x16）
-                Bitmap* smallBitmap = new Bitmap(16, 16, PixelFormat32bppARGB);
-                Graphics smallGraphics(smallBitmap);
-                smallGraphics.SetSmoothingMode(SmoothingModeHighQuality);
-                smallGraphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-                smallGraphics.DrawImage(logoImg, 0, 0, 16, 16);
-                smallBitmap->GetHICON(&hAppIconSmall);
-                delete smallBitmap;
-                delete logoImg;
+    // 资源损坏或缺失时，也通过 GDI+ 解码实际像素，不直接读取 ICO 内部图标帧。
+    if (!g_hAppIcon || !g_hAppIconSmall) {
+        std::wstring logoPath = exeDir + L"\\logo.ico";
+        if (fs::exists(logoPath)) {
+            std::unique_ptr<Image> logo(Image::FromFile(logoPath.c_str()));
+            if (logo && logo->GetLastStatus() == Ok) {
+                if (!g_hAppIcon) g_hAppIcon = CreateSizedIconFromImage(
+                    logo.get(), GetSystemMetrics(SM_CXICON));
+                if (!g_hAppIconSmall) g_hAppIconSmall = CreateSizedIconFromImage(
+                    logo.get(), GetSystemMetrics(SM_CXSMICON));
             }
         }
     }
     
     // 如果都没有，使用默认图标
-    if (!hAppIcon) {
-        hAppIcon = LoadIcon(nullptr, IDI_APPLICATION);
-        hAppIconSmall = LoadIcon(nullptr, IDI_APPLICATION);
-    }
+    if (!g_hAppIcon) g_hAppIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    if (!g_hAppIconSmall) g_hAppIconSmall = g_hAppIcon;
     
     // 注册准心窗口类
     WNDCLASSEX wcex = {0};
@@ -924,8 +926,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     wcex.lpszClassName = CLASS_NAME;
     wcex.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wcex.hIcon = hAppIcon;  // 设置窗口图标
-    wcex.hIconSm = hAppIconSmall;  // 设置小图标
+    wcex.hIcon = g_hAppIcon;  // 设置窗口图标
+    wcex.hIconSm = g_hAppIconSmall;  // 设置小图标
     
     if (!RegisterClassEx(&wcex)) {
         MessageBox(nullptr, L"窗口类注册失败！", L"错误", MB_ICONERROR);
@@ -949,8 +951,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     wcexPreview.hbrBackground = nullptr;  // 不使用系统背景，避免边框
     wcexPreview.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wcexPreview.style = CS_HREDRAW | CS_VREDRAW;
-    wcexPreview.hIcon = hAppIcon;  // 设置窗口图标
-    wcexPreview.hIconSm = hAppIconSmall;  // 设置小图标
+    wcexPreview.hIcon = g_hAppIcon;  // 设置窗口图标
+    wcexPreview.hIconSm = g_hAppIconSmall;  // 设置小图标
     
     if (!RegisterClassEx(&wcexPreview)) {
         MessageBox(nullptr, L"预览窗口类注册失败！", L"错误", MB_ICONERROR);
@@ -1354,6 +1356,161 @@ void LoadCrosshairImages() {
         std::min((int)g_defaultSubgroups.size() - 1, g_currentSubcategoryIndex));
 }
 
+static bool IsSupportedCrosshairImage(const fs::path& path) {
+    static const std::vector<std::wstring> extensions = {
+        L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".tif", L".tiff", L".ico"
+    };
+    std::wstring extension = path.extension().wstring();
+    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+    return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
+}
+
+static fs::path GetCustomResourceDirectory() {
+    return fs::path(GetResourceDir()) / L"自定义";
+}
+
+static bool SameFilesystemPath(const fs::path& left, const fs::path& right) {
+    std::error_code error;
+    fs::path normalizedLeft = fs::weakly_canonical(left, error);
+    if (error) { error.clear(); normalizedLeft = fs::absolute(left, error).lexically_normal(); }
+    error.clear();
+    fs::path normalizedRight = fs::weakly_canonical(right, error);
+    if (error) { error.clear(); normalizedRight = fs::absolute(right, error).lexically_normal(); }
+    return _wcsicmp(normalizedLeft.wstring().c_str(), normalizedRight.wstring().c_str()) == 0;
+}
+
+static fs::path MakeUniqueImportPath(const fs::path& source, const fs::path& directory) {
+    fs::path destination = directory / source.filename();
+    if (!fs::exists(destination) || SameFilesystemPath(source, destination)) return destination;
+    const std::wstring stem = source.stem().wstring();
+    const std::wstring extension = source.extension().wstring();
+    for (int suffix = 2; suffix < 10000; ++suffix) {
+        destination = directory / (stem + L" (" + std::to_wstring(suffix) + L")" + extension);
+        if (!fs::exists(destination)) return destination;
+    }
+    return {};
+}
+
+static int FindCrosshairByPath(const fs::path& path) {
+    for (int index = 0; index < (int)g_crosshairs.size(); ++index) {
+        if (SameFilesystemPath(g_crosshairs[index].path, path)) return index;
+    }
+    return -1;
+}
+
+static bool ImportCustomCrosshairFiles(HWND owner, const std::vector<std::wstring>& files) {
+    if (files.empty()) return false;
+
+    fs::path destinationDirectory = GetCustomResourceDirectory();
+    std::error_code error;
+    fs::create_directories(destinationDirectory, error);
+    if (error) {
+        MessageBoxW(owner, (L"无法创建自定义准星目录：\n" + destinationDirectory.wstring()).c_str(),
+            L"导入图片", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    std::vector<fs::path> importedPaths;
+    std::vector<std::wstring> failures;
+    for (const std::wstring& file : files) {
+        fs::path source(file);
+        if (!fs::is_regular_file(source, error) || error) {
+            failures.push_back(source.filename().wstring() + L"：文件不存在或无法读取");
+            error.clear();
+            continue;
+        }
+        if (!IsSupportedCrosshairImage(source)) {
+            failures.push_back(source.filename().wstring() + L"：不支持的图片格式");
+            continue;
+        }
+        std::unique_ptr<Image> image(Image::FromFile(source.wstring().c_str()));
+        if (!image || image->GetLastStatus() != Ok || image->GetWidth() == 0 || image->GetHeight() == 0) {
+            failures.push_back(source.filename().wstring() + L"：图片文件无效");
+            continue;
+        }
+
+        fs::path destination = MakeUniqueImportPath(source, destinationDirectory);
+        if (destination.empty()) {
+            failures.push_back(source.filename().wstring() + L"：无法生成目标文件名");
+            continue;
+        }
+        if (!SameFilesystemPath(source, destination)) {
+            error.clear();
+            fs::copy_file(source, destination, fs::copy_options::none, error);
+            if (error) {
+                failures.push_back(source.filename().wstring() + L"：复制失败");
+                continue;
+            }
+        }
+        importedPaths.push_back(destination);
+    }
+
+    if (!importedPaths.empty()) {
+        g_crosshairs.clear();
+        LoadCrosshairImages();
+        g_currentTabIndex = 1;
+        g_libraryScroll = 0;
+        g_selectedLibraryIndex = FindCrosshairByPath(importedPaths.back());
+        if (g_selectedLibraryIndex < 0 && !g_crosshairs.empty()) g_selectedLibraryIndex = 0;
+        if (g_hwndPreview) InvalidateRect(g_hwndPreview, nullptr, FALSE);
+        if (g_hwndLibrary) InvalidateRect(g_hwndLibrary, nullptr, FALSE);
+    }
+
+    if (!failures.empty()) {
+        std::wstring message = L"以下文件未能导入：\n\n";
+        size_t shown = std::min<size_t>(failures.size(), 8);
+        for (size_t i = 0; i < shown; ++i) message += L"• " + failures[i] + L"\n";
+        if (failures.size() > shown) message += L"其余 " + std::to_wstring(failures.size() - shown) + L" 个文件也未能导入。";
+        MessageBoxW(owner, message.c_str(), L"导入图片", MB_OK | MB_ICONWARNING);
+    }
+    return !importedPaths.empty();
+}
+
+bool ChooseAndImportCustomCrosshairs(HWND owner) {
+    std::vector<wchar_t> buffer(65536, L'\0');
+    const wchar_t filter[] =
+        L"图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.ico)\0"
+        L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.ico\0"
+        L"所有文件 (*.*)\0*.*\0\0";
+    OPENFILENAMEW dialog = {};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter;
+    dialog.lpstrFile = buffer.data();
+    dialog.nMaxFile = (DWORD)buffer.size();
+    dialog.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    dialog.lpstrTitle = L"导入自定义准星图片";
+    if (!GetOpenFileNameW(&dialog)) return false;
+
+    std::vector<std::wstring> files;
+    const wchar_t* first = buffer.data();
+    const wchar_t* next = first + wcslen(first) + 1;
+    if (*next == L'\0') {
+        files.emplace_back(first);
+    } else {
+        fs::path directory(first);
+        while (*next != L'\0') {
+            files.push_back((directory / next).wstring());
+            next += wcslen(next) + 1;
+        }
+    }
+    return ImportCustomCrosshairFiles(owner, files);
+}
+
+void HandleCustomCrosshairDrop(HWND owner, HDROP drop) {
+    std::vector<std::wstring> files;
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT index = 0; index < count; ++index) {
+        UINT length = DragQueryFileW(drop, index, nullptr, 0);
+        std::wstring path(length + 1, L'\0');
+        DragQueryFileW(drop, index, path.data(), length + 1);
+        path.resize(length);
+        files.push_back(path);
+    }
+    DragFinish(drop);
+    ImportCustomCrosshairFiles(owner, files);
+}
+
 // 获取准心分组名称
 std::wstring GetGroupName(const std::wstring& name) {
     if (name.find(L"丁字") != std::wstring::npos) return L"丁字";
@@ -1412,21 +1569,27 @@ std::wstring GetResourceDir() {
 // 从 GDI+ Image 创建 HICON
 HICON CreateIconFromImage(Image* img) {
     if (!img || img->GetLastStatus() != Ok) return nullptr;
-    
-    // 转换为 Bitmap
-    Bitmap* bitmap = static_cast<Bitmap*>(img);
-    if (!bitmap) {
-        // 如果不是 Bitmap，创建一个
-        bitmap = new Bitmap(img->GetWidth(), img->GetHeight(), PixelFormat32bppARGB);
-        Graphics graphics(bitmap);
-        graphics.DrawImage(img, 0, 0, img->GetWidth(), img->GetHeight());
-    }
-    
-    // 获取 HICON
-    HICON hIcon;
-    Status status = bitmap->GetHICON(&hIcon);
-    
-    return (status == Ok) ? hIcon : nullptr;
+    int size = std::max(1, std::max((int)img->GetWidth(), (int)img->GetHeight()));
+    return CreateSizedIconFromImage(img, size);
+}
+
+HICON CreateSizedIconFromImage(Image* img, int size) {
+    if (!img || img->GetLastStatus() != Ok || size <= 0) return nullptr;
+    Bitmap bitmap(size, size, PixelFormat32bppARGB);
+    Graphics graphics(&bitmap);
+    graphics.SetCompositingMode(CompositingModeSourceCopy);
+    graphics.SetCompositingQuality(CompositingQualityHighQuality);
+    graphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+    graphics.Clear(Color(0, 0, 0, 0));
+    float sourceWidth = (float)std::max<UINT>(1, img->GetWidth());
+    float sourceHeight = (float)std::max<UINT>(1, img->GetHeight());
+    float scale = std::min(size / sourceWidth, size / sourceHeight);
+    float width = sourceWidth * scale;
+    float height = sourceHeight * scale;
+    graphics.DrawImage(img, RectF((size - width) * 0.5f, (size - height) * 0.5f, width, height));
+    HICON icon = nullptr;
+    return bitmap.GetHICON(&icon) == Ok ? icon : nullptr;
 }
 
 // 创建系统托盘图标
@@ -1437,22 +1600,7 @@ void CreateTrayIcon(HWND hwnd) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     
-    // 尝试加载 logo.png 作为图标
-    HICON hIcon = nullptr;
-    if (fs::exists(L"logo.png")) {
-        Image* logoImg = Image::FromFile(L"logo.png");
-        if (logoImg && logoImg->GetLastStatus() == Ok) {
-            hIcon = CreateIconFromImage(logoImg);
-            delete logoImg;
-        }
-    }
-    
-    // 如果加载失败，使用默认图标
-    if (!hIcon) {
-        hIcon = LoadIcon(nullptr, IDI_APPLICATION);
-    }
-    
-    g_nid.hIcon = hIcon;
+    g_nid.hIcon = g_hAppIconSmall ? g_hAppIconSmall : LoadIcon(nullptr, IDI_APPLICATION);
     wcscpy_s(g_nid.szTip, L"屏幕准心 - 双击打开设置，右键打开菜单");
     
     Shell_NotifyIcon(NIM_ADD, &g_nid);
@@ -2387,6 +2535,20 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             POINT point = {};
             GetCursorPos(&point);
             ScreenToClient(hwnd, &point);
+            if (g_calibrationFullscreen && g_activePanel == UI::PanelId::Calibration) {
+                RECT parameterTitle = {g_fullscreenParameterPanel.left, g_fullscreenParameterPanel.top,
+                    g_fullscreenParameterPanel.right, g_fullscreenParameterPanel.top + 40};
+                RECT layerTitle = {g_fullscreenLayerPanel.left, g_fullscreenLayerPanel.top,
+                    g_fullscreenLayerPanel.right, g_fullscreenLayerPanel.top + 40};
+                RECT addTitle = {g_fullscreenAddPanel.left, g_fullscreenAddPanel.top,
+                    g_fullscreenAddPanel.right, g_fullscreenAddPanel.top + 40};
+                if ((g_fullscreenParameterPanelVisible && PtIn(parameterTitle, point.x, point.y)) ||
+                    (g_fullscreenLayerPanelVisible && PtIn(layerTitle, point.x, point.y)) ||
+                    (g_fullscreenAddPanelVisible && PtIn(addTitle, point.x, point.y))) {
+                    SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
+                    return TRUE;
+                }
+            }
             if (g_activePanel == UI::PanelId::Editor &&
                 PtIn(GetMainLayout(hwnd).previewSplitter, point.x, point.y)) {
                 SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
@@ -2447,6 +2609,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
             if (g_calibrationFullscreen) {
                 SetFocus(hwnd);
+                HandleCalibrationMouseDown(hwnd, x, y);
                 return 0;
             }
             UI::ShellLayout shell = UI::GetShellLayout(hwnd);
@@ -2466,6 +2629,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             if (g_activePanel == UI::PanelId::Library) {
                 if (HandleLibraryCategoryClick(hwnd, x, y)) return 0;
+                if (HandleLibraryImportClick(hwnd, x, y)) return 0;
                 int index = HitLibraryItem(hwnd, x, y);
                 if (index >= 0) {
                     g_selectedLibraryIndex = index;
@@ -2594,7 +2758,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (g_activePanel == UI::PanelId::Settings && HandleSettingsMouseMove(
                 hwnd, GET_X_LPARAM(lParam))) return 0;
             if (g_activePanel == UI::PanelId::Calibration && HandleCalibrationMouseMove(
-                hwnd, GET_X_LPARAM(lParam))) return 0;
+                hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
             if (g_draggingPreviewSplitter) {
                 RECT client = {};
                 GetClientRect(hwnd, &client);
@@ -2662,10 +2826,20 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             break;
         case WM_CAPTURECHANGED:
             g_calibrationDraggingRow = -1;
+            g_fullscreenDraggingPanel = 0;
             g_settingsDragging = -1;
             if (g_draggingPreviewSplitter) {
                 g_draggingPreviewSplitter = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_DROPFILES:
+            if (g_activePanel == UI::PanelId::Library && g_currentTabIndex == 1) {
+                HandleCustomCrosshairDrop(hwnd, (HDROP)wParam);
+            } else {
+                DragFinish((HDROP)wParam);
+                MessageBoxW(hwnd, L"请先打开“资源库”的“自定义”分类，再拖入图片。",
+                    L"导入图片", MB_OK | MB_ICONINFORMATION);
             }
             return 0;
         case WM_KEYDOWN:
@@ -2699,10 +2873,22 @@ struct CalibrationLayout {
     RECT viewport = {};
     RECT layerPanel = {};
     RECT parameterPanel = {};
+    RECT addPanel = {};
     RECT fullscreenButton = {};
     RECT libraryButton = {};
     RECT presetButton = {};
     RECT addLayerButton = {};
+    RECT fullscreenToolbar = {};
+    RECT parameterToggle = {};
+    RECT layerToggle = {};
+    RECT addToggle = {};
+    RECT exitFullscreenButton = {};
+    RECT parameterTitleBar = {};
+    RECT layerTitleBar = {};
+    RECT addTitleBar = {};
+    RECT parameterCloseButton = {};
+    RECT layerCloseButton = {};
+    RECT addCloseButton = {};
     int rowY[8] = {};
     int trackX = 0;
     int trackW = 0;
@@ -2711,7 +2897,48 @@ struct CalibrationLayout {
     int plusX = 0;
     int layerTop = 0;
     int layerRows = 0;
+    int addGridTop = 0;
+    int addItemWidth = 0;
+    int addItemHeight = 0;
+    int addColumns = 0;
+    int addRows = 0;
 };
+
+static void ClampFullscreenPanel(RECT& panel, const RECT& client) {
+    int width = std::max(1L, panel.right - panel.left);
+    int height = std::max(1L, panel.bottom - panel.top);
+    int minLeft = client.left + 8;
+    int maxLeft = std::max(minLeft, (int)client.right - width - 8);
+    int minTop = client.top + 66;
+    int maxTop = std::max(minTop, (int)client.bottom - height - 8);
+    panel.left = std::max(minLeft, std::min(maxLeft, (int)panel.left));
+    panel.top = std::max(minTop, std::min(maxTop, (int)panel.top));
+    panel.right = panel.left + width;
+    panel.bottom = panel.top + height;
+}
+
+static void EnsureFullscreenPanelLayout(const RECT& client) {
+    int clientWidth = std::max(640L, client.right - client.left);
+    int clientHeight = std::max(480L, client.bottom - client.top);
+    int panelHeight = std::min(500, std::max(420, clientHeight - 92));
+    int parameterWidth = std::min(390, std::max(340, clientWidth - 32));
+    int layerWidth = std::min(260, std::max(220, clientWidth - 32));
+    if (!g_fullscreenPanelLayoutInitialized) {
+        g_fullscreenParameterPanel = {client.right - parameterWidth - 16, 76,
+            client.right - 16, 76 + panelHeight};
+        g_fullscreenLayerPanel = {g_fullscreenParameterPanel.left - layerWidth - 12, 76,
+            g_fullscreenParameterPanel.left - 12, 76 + panelHeight};
+        int addWidth = std::min(590, std::max(360, clientWidth - 64));
+        int addHeight = std::min(480, std::max(330, clientHeight - 130));
+        int addLeft = client.left + (clientWidth - addWidth) / 2;
+        int addTop = client.top + (clientHeight - addHeight) / 2;
+        g_fullscreenAddPanel = {addLeft, addTop, addLeft + addWidth, addTop + addHeight};
+        g_fullscreenPanelLayoutInitialized = true;
+    }
+    ClampFullscreenPanel(g_fullscreenParameterPanel, client);
+    ClampFullscreenPanel(g_fullscreenLayerPanel, client);
+    ClampFullscreenPanel(g_fullscreenAddPanel, client);
+}
 
 CalibrationLayout GetCalibrationLayout(HWND hwnd) {
     RECT client = {};
@@ -2719,6 +2946,59 @@ CalibrationLayout GetCalibrationLayout(HWND hwnd) {
     CalibrationLayout layout;
     if (g_calibrationFullscreen) {
         layout.viewport = client;
+        EnsureFullscreenPanelLayout(client);
+        layout.fullscreenToolbar = {16, 14, std::min(client.right - 16, 612L), 58};
+        layout.parameterToggle = {26, 20, 156, 52};
+        layout.layerToggle = {164, 20, 294, 52};
+        layout.addToggle = {302, 20, 432, 52};
+        layout.exitFullscreenButton = {440, 20, 602, 52};
+        if (g_fullscreenParameterPanelVisible) layout.parameterPanel = g_fullscreenParameterPanel;
+        if (g_fullscreenLayerPanelVisible) layout.layerPanel = g_fullscreenLayerPanel;
+        if (g_fullscreenAddPanelVisible) layout.addPanel = g_fullscreenAddPanel;
+
+        if (g_fullscreenParameterPanelVisible) {
+            layout.parameterTitleBar = {layout.parameterPanel.left, layout.parameterPanel.top,
+                layout.parameterPanel.right, layout.parameterPanel.top + 40};
+            layout.parameterCloseButton = {layout.parameterPanel.right - 34,
+                layout.parameterPanel.top + 7, layout.parameterPanel.right - 8,
+                layout.parameterPanel.top + 33};
+            int panelWidth = layout.parameterPanel.right - layout.parameterPanel.left;
+            int panelHeight = layout.parameterPanel.bottom - layout.parameterPanel.top;
+            int rowGap = std::max(40, std::min(50, (panelHeight - 112) / 7));
+            layout.trackX = layout.parameterPanel.left + 104;
+            layout.trackW = std::max(80, panelWidth - 104 - 122);
+            layout.minusX = layout.trackX + layout.trackW + 7;
+            layout.valueX = layout.minusX + 29;
+            layout.plusX = layout.valueX + 62;
+            for (int row = 0; row < 8; ++row) {
+                layout.rowY[row] = layout.parameterPanel.top + 88 + row * rowGap;
+            }
+        }
+        if (g_fullscreenLayerPanelVisible) {
+            layout.layerTitleBar = {layout.layerPanel.left, layout.layerPanel.top,
+                layout.layerPanel.right, layout.layerPanel.top + 40};
+            layout.layerCloseButton = {layout.layerPanel.right - 34, layout.layerPanel.top + 7,
+                layout.layerPanel.right - 8, layout.layerPanel.top + 33};
+            layout.addLayerButton = {layout.layerPanel.left + 12, layout.layerPanel.bottom - 44,
+                layout.layerPanel.right - 12, layout.layerPanel.bottom - 10};
+            layout.layerTop = layout.layerPanel.top + 74;
+            layout.layerRows = std::max(1,
+                (int)(layout.addLayerButton.top - layout.layerTop - 6) / 54);
+        }
+        if (g_fullscreenAddPanelVisible) {
+            layout.addTitleBar = {layout.addPanel.left, layout.addPanel.top,
+                layout.addPanel.right, layout.addPanel.top + 40};
+            layout.addCloseButton = {layout.addPanel.right - 34, layout.addPanel.top + 7,
+                layout.addPanel.right - 8, layout.addPanel.top + 33};
+            int contentWidth = layout.addPanel.right - layout.addPanel.left - 24;
+            layout.addColumns = contentWidth >= 500 ? 4 : contentWidth >= 360 ? 3 : 2;
+            layout.addItemWidth = std::max(86, (contentWidth - (layout.addColumns - 1) * 10) /
+                std::max(1, layout.addColumns));
+            layout.addItemHeight = 92;
+            layout.addGridTop = layout.addPanel.top + 52;
+            layout.addRows = std::max(1, (int)
+                (layout.addPanel.bottom - layout.addGridTop - 12) / (layout.addItemHeight + 10));
+        }
         return layout;
     }
     UI::ShellLayout shell = UI::GetShellLayout(hwnd);
@@ -2770,6 +3050,93 @@ void DrawCalibrationPanel(Graphics& graphics, const RECT& rect) {
     graphics.DrawPath(&border, &path);
 }
 
+static void DrawFullscreenPanelFrame(Graphics& graphics, const RECT& panel,
+    const RECT& closeButton, UI::IconId icon, const wchar_t* title) {
+    DrawCalibrationPanel(graphics, panel);
+    SolidBrush titleBackground(UI::ChromeColor(UI::SURFACE_ALT, 244));
+    graphics.FillRectangle(&titleBackground, panel.left + 1, panel.top + 1,
+        panel.right - panel.left - 2, 39);
+    Pen divider(UI::BORDER, 1.0f);
+    graphics.DrawLine(&divider, (INT)panel.left + 1, (INT)panel.top + 40,
+        (INT)panel.right - 1, (INT)panel.top + 40);
+    RECT iconRect = {panel.left + 10, panel.top + 8, panel.left + 34, panel.top + 32};
+    UI::DrawIcon(graphics, icon, iconRect, UI::ACCENT, 1.7f);
+    Font titleFont(UI::FONT, 9, FontStyleBold);
+    SolidBrush text(UI::TEXT);
+    graphics.DrawString(title, -1, &titleFont,
+        PointF((REAL)panel.left + 40, (REAL)panel.top + 11), &text);
+    DrawIconCommandButton(graphics, closeButton, UI::IconId::Close);
+}
+
+static void DrawFullscreenCalibrationToolbar(Graphics& graphics, const CalibrationLayout& layout) {
+    DrawCalibrationPanel(graphics, layout.fullscreenToolbar);
+    DrawIconCommandButton(graphics, layout.parameterToggle, UI::IconId::Editor,
+        L"图像参数", g_fullscreenParameterPanelVisible);
+    DrawIconCommandButton(graphics, layout.layerToggle, UI::IconId::Calibration,
+        L"参考图片", g_fullscreenLayerPanelVisible);
+    DrawIconCommandButton(graphics, layout.addToggle, UI::IconId::Add,
+        L"添加图片", g_fullscreenAddPanelVisible);
+    DrawIconCommandButton(graphics, layout.exitFullscreenButton, UI::IconId::Fullscreen,
+        L"退出全屏");
+}
+
+static RECT FullscreenAddItemRect(const CalibrationLayout& layout, int slot) {
+    int column = slot % std::max(1, layout.addColumns);
+    int row = slot / std::max(1, layout.addColumns);
+    int left = layout.addPanel.left + 12 + column * (layout.addItemWidth + 10);
+    int top = layout.addGridTop + row * (layout.addItemHeight + 10);
+    return {left, top, left + layout.addItemWidth, top + layout.addItemHeight};
+}
+
+static void DrawFullscreenAddPanel(Graphics& graphics, const CalibrationLayout& layout) {
+    if (!g_fullscreenAddPanelVisible || layout.addColumns <= 0) return;
+    DrawFullscreenPanelFrame(graphics, layout.addPanel, layout.addCloseButton,
+        UI::IconId::Add, L"添加参考图片");
+    int totalRows = ((int)g_crosshairs.size() + layout.addColumns - 1) / layout.addColumns;
+    int maxScroll = std::max(0, totalRows - layout.addRows);
+    g_fullscreenAddScroll = std::max(0, std::min(g_fullscreenAddScroll, maxScroll));
+    int first = g_fullscreenAddScroll * layout.addColumns;
+    int visibleSlots = layout.addRows * layout.addColumns;
+    Font nameFont(UI::FONT, 8, FontStyleRegular);
+    SolidBrush text(UI::TEXT), muted(UI::TEXT_MUTED);
+    for (int slot = 0; slot < visibleSlots; ++slot) {
+        int index = first + slot;
+        if (index >= (int)g_crosshairs.size()) break;
+        RECT card = FullscreenAddItemRect(layout, slot);
+        GraphicsPath cardPath;
+        UI::RoundedRect(cardPath, (REAL)card.left, (REAL)card.top,
+            (REAL)(card.right - card.left), (REAL)(card.bottom - card.top), 5.0f);
+        SolidBrush cardFill(index == g_selectedLibraryIndex ? UI::SURFACE_ALT : UI::BG);
+        Pen cardBorder(index == g_selectedLibraryIndex ? UI::ACCENT : UI::BORDER,
+            index == g_selectedLibraryIndex ? 1.5f : 1.0f);
+        graphics.FillPath(&cardFill, &cardPath);
+        graphics.DrawPath(&cardBorder, &cardPath);
+        Image* image = GetPreviewImage(g_crosshairs[index].path,
+            GetLibraryImage(g_crosshairs[index].path));
+        if (image) {
+            REAL iw = (REAL)std::max<UINT>(1, image->GetWidth());
+            REAL ih = (REAL)std::max<UINT>(1, image->GetHeight());
+            REAL limit = (REAL)std::min(52, layout.addItemWidth - 18);
+            REAL scale = std::min(limit / iw, limit / ih);
+            REAL dw = iw * scale, dh = ih * scale;
+            graphics.DrawImage(image, RectF((REAL)(card.left + card.right) * 0.5f - dw * 0.5f,
+                (REAL)card.top + 8 + (limit - dh) * 0.5f, dw, dh));
+        }
+        StringFormat nameFormat;
+        nameFormat.SetAlignment(StringAlignmentCenter);
+        nameFormat.SetTrimming(StringTrimmingEllipsisCharacter);
+        RectF nameRect((REAL)card.left + 5, (REAL)card.bottom - 27,
+            (REAL)(card.right - card.left - 10), 20.0f);
+        graphics.DrawString(g_crosshairs[index].name.c_str(), -1, &nameFont,
+            nameRect, &nameFormat, &text);
+    }
+    if (g_crosshairs.empty()) {
+        Font emptyFont(UI::FONT, 9, FontStyleRegular);
+        graphics.DrawString(L"资源库中暂无可添加图片", -1, &emptyFont,
+            PointF((REAL)layout.addPanel.left + 18, (REAL)layout.addGridTop + 8), &muted);
+    }
+}
+
 void DrawCalibrationWindow(Graphics& graphics, HWND hwnd) {
     RECT client = {};
     GetClientRect(hwnd, &client);
@@ -2777,62 +3144,81 @@ void DrawCalibrationWindow(Graphics& graphics, HWND hwnd) {
     UI::DrawWindowBackground(graphics, client);
     if (g_calibrationFullscreen) {
         DrawPixelAccurateCanvas(graphics, layout.viewport, true);
-        return;
+        DrawFullscreenCalibrationToolbar(graphics, layout);
+        if (g_fullscreenLayerPanelVisible) {
+            DrawFullscreenPanelFrame(graphics, layout.layerPanel, layout.layerCloseButton,
+                UI::IconId::Calibration, L"参考图片");
+        }
+        if (g_fullscreenParameterPanelVisible) {
+            DrawFullscreenPanelFrame(graphics, layout.parameterPanel, layout.parameterCloseButton,
+                UI::IconId::Editor, L"图像参数");
+        }
+    } else {
+        UI::ShellLayout shell = UI::GetShellLayout(hwnd);
+        SolidBrush header(UI::ChromeColor(UI::TOPBAR));
+        graphics.FillRectangle(&header, (INT)shell.header.left, (INT)shell.header.top,
+            (INT)(shell.header.right - shell.header.left), (INT)(shell.header.bottom - shell.header.top));
+        Pen headerBorder(UI::BORDER, 1.0f);
+        graphics.DrawLine(&headerBorder, (INT)shell.header.left, (INT)shell.header.bottom - 1,
+            (INT)shell.header.right, (INT)shell.header.bottom - 1);
+        UI::DrawSidebar(graphics, shell, g_activePanel);
+        Font title(UI::FONT, 15, FontStyleBold);
+        SolidBrush titleText(UI::TEXT);
+        graphics.DrawString(UI::PanelTitle(UI::PanelId::Calibration), -1, &title,
+            PointF((REAL)shell.header.left + 22, 17), &titleText);
+        Font badgeFont(UI::FONT, 8, FontStyleBold);
+        RECT safeBadge = {shell.header.left + 168, 20, shell.header.left + 292, 46};
+        GraphicsPath safePath;
+        UI::RoundedRect(safePath, (REAL)safeBadge.left, (REAL)safeBadge.top,
+            (REAL)(safeBadge.right - safeBadge.left), (REAL)(safeBadge.bottom - safeBadge.top), 5.0f);
+        SolidBrush safeBackground(Color(255, 61, 29, 31));
+        SolidBrush safeBrush(Color(255, 255, 126, 126));
+        graphics.FillPath(&safeBackground, &safePath);
+        StringFormat safeCenter;
+        safeCenter.SetAlignment(StringAlignmentCenter);
+        safeCenter.SetLineAlignment(StringAlignmentCenter);
+        RectF safeRect((REAL)safeBadge.left, (REAL)safeBadge.top,
+            (REAL)(safeBadge.right - safeBadge.left), (REAL)(safeBadge.bottom - safeBadge.top));
+        graphics.DrawString(L"真实准星已关闭", -1, &badgeFont, safeRect, &safeCenter, &safeBrush);
+        DrawIconCommandButton(graphics, layout.fullscreenButton, UI::IconId::Fullscreen,
+            L"全屏校准", true);
+
+        DrawCalibrationPanel(graphics, layout.layerPanel);
+        DrawCalibrationPanel(graphics, layout.parameterPanel);
+        DrawPixelAccurateCanvas(graphics, layout.viewport, true);
+        Pen viewportBorder(UI::BORDER, 1.0f);
+        graphics.DrawRectangle(&viewportBorder, (INT)layout.viewport.left, (INT)layout.viewport.top,
+            (INT)(layout.viewport.right - layout.viewport.left - 1),
+            (INT)(layout.viewport.bottom - layout.viewport.top - 1));
     }
 
-    UI::ShellLayout shell = UI::GetShellLayout(hwnd);
-    SolidBrush header(UI::ChromeColor(UI::TOPBAR));
-    graphics.FillRectangle(&header, (INT)shell.header.left, (INT)shell.header.top,
-        (INT)(shell.header.right - shell.header.left), (INT)(shell.header.bottom - shell.header.top));
-    Pen headerBorder(UI::BORDER, 1.0f);
-    graphics.DrawLine(&headerBorder, (INT)shell.header.left, (INT)shell.header.bottom - 1,
-        (INT)shell.header.right, (INT)shell.header.bottom - 1);
-    UI::DrawSidebar(graphics, shell, g_activePanel);
-    Font title(UI::FONT, 15, FontStyleBold);
-    SolidBrush text(UI::TEXT);
-    graphics.DrawString(UI::PanelTitle(UI::PanelId::Calibration), -1, &title,
-        PointF((REAL)shell.header.left + 22, 17), &text);
-    Font stateFont(UI::FONT, 8, FontStyleBold);
-    RECT safeBadge = {shell.header.left + 168, 20, shell.header.left + 292, 46};
-    GraphicsPath safePath;
-    UI::RoundedRect(safePath, (REAL)safeBadge.left, (REAL)safeBadge.top,
-        (REAL)(safeBadge.right - safeBadge.left), (REAL)(safeBadge.bottom - safeBadge.top), 5.0f);
-    SolidBrush safeBackground(Color(255, 61, 29, 31));
-    SolidBrush safeBrush(Color(255, 255, 126, 126));
-    graphics.FillPath(&safeBackground, &safePath);
-    StringFormat safeCenter;
-    safeCenter.SetAlignment(StringAlignmentCenter);
-    safeCenter.SetLineAlignment(StringAlignmentCenter);
-    RectF safeRect((REAL)safeBadge.left, (REAL)safeBadge.top,
-        (REAL)(safeBadge.right - safeBadge.left), (REAL)(safeBadge.bottom - safeBadge.top));
-    graphics.DrawString(L"真实准星已关闭", -1, &stateFont, safeRect, &safeCenter, &safeBrush);
-    DrawIconCommandButton(graphics, layout.fullscreenButton, UI::IconId::Fullscreen,
-        L"全屏校准", true);
-
-    DrawCalibrationPanel(graphics, layout.layerPanel);
-    DrawCalibrationPanel(graphics, layout.parameterPanel);
-    DrawPixelAccurateCanvas(graphics, layout.viewport, true);
-    Pen viewportBorder(UI::BORDER, 1.0f);
-    graphics.DrawRectangle(&viewportBorder, (INT)layout.viewport.left, (INT)layout.viewport.top,
-        (INT)(layout.viewport.right - layout.viewport.left - 1),
-        (INT)(layout.viewport.bottom - layout.viewport.top - 1));
-
     Font section(UI::FONT, 10, FontStyleBold);
+    Font stateFont(UI::FONT, 8, FontStyleBold);
+    SolidBrush text(UI::TEXT);
     SolidBrush muted(UI::TEXT_MUTED);
-    graphics.DrawString(L"参考图片", -1, &section,
-        PointF((REAL)layout.layerPanel.left + 14, (REAL)layout.layerPanel.top + 14), &text);
+    if (g_calibrationFullscreen && g_fullscreenLayerPanelVisible) {
+        graphics.DrawString(L"显示图层", -1, &section,
+            PointF((REAL)layout.layerPanel.left + 14, (REAL)layout.layerPanel.top + 48), &text);
+    } else if (!g_calibrationFullscreen) {
+        graphics.DrawString(L"参考图片", -1, &section,
+            PointF((REAL)layout.layerPanel.left + 14, (REAL)layout.layerPanel.top + 14), &text);
+    }
     int visibleCount = 0;
     for (const auto& layer : g_layers) if (layer.visible) ++visibleCount;
     std::wstring countText = std::to_wstring(visibleCount) + L" / " + std::to_wstring(g_layers.size());
     StringFormat right;
     right.SetAlignment(StringAlignmentFar);
-    RectF countRect((REAL)layout.layerPanel.left + 100, (REAL)layout.layerPanel.top + 16,
+    int layerHeadingY = g_calibrationFullscreen ? layout.layerPanel.top + 50 : layout.layerPanel.top + 16;
+    RectF countRect((REAL)layout.layerPanel.left + 100, (REAL)layerHeadingY,
         (REAL)(layout.layerPanel.right - layout.layerPanel.left - 114), 20.0f);
-    graphics.DrawString(countText.c_str(), -1, &stateFont, countRect, &right, &muted);
+    if (!g_calibrationFullscreen || g_fullscreenLayerPanelVisible) {
+        graphics.DrawString(countText.c_str(), -1, &stateFont, countRect, &right, &muted);
+    }
 
     int maxScroll = std::max(0, (int)g_layers.size() - layout.layerRows);
     g_calibrationLayerScroll = std::max(0, std::min(g_calibrationLayerScroll, maxScroll));
-    for (int slot = 0; slot < layout.layerRows; ++slot) {
+    for (int slot = 0; slot < layout.layerRows &&
+        (!g_calibrationFullscreen || g_fullscreenLayerPanelVisible); ++slot) {
         int index = g_calibrationLayerScroll + slot;
         if (index >= (int)g_layers.size()) break;
         const CrosshairLayer& layer = g_layers[index];
@@ -2873,20 +3259,26 @@ void DrawCalibrationWindow(Graphics& graphics, HWND hwnd) {
         RectF nameRect((REAL)row.left + 76, (REAL)row.top, (REAL)(row.right - row.left - 86), 46.0f);
         graphics.DrawString(layer.name.c_str(), -1, &nameFont, nameRect, &trim, &text);
     }
-    DrawIconCommandButton(graphics, layout.addLayerButton, UI::IconId::Add, L"添加参考图片");
+    if (!g_calibrationFullscreen || g_fullscreenLayerPanelVisible) {
+        DrawIconCommandButton(graphics, layout.addLayerButton, UI::IconId::Add, L"添加参考图片");
+    }
 
     std::wstring parameterTitle = L"图像参数";
     if (g_selectedLayer >= 0 && g_selectedLayer < (int)g_layers.size()) {
         parameterTitle += L"  ·  " + g_layers[g_selectedLayer].name;
     }
+    int parameterTitleY = g_calibrationFullscreen ? layout.parameterPanel.top + 46 : layout.parameterPanel.top + 14;
     RectF parameterTitleRect((REAL)layout.parameterPanel.left + 14,
-        (REAL)layout.parameterPanel.top + 14,
+        (REAL)parameterTitleY,
         (REAL)(layout.parameterPanel.right - layout.parameterPanel.left - 28), 24.0f);
     StringFormat titleTrim;
     titleTrim.SetTrimming(StringTrimmingEllipsisCharacter);
-    graphics.DrawString(parameterTitle.c_str(), -1, &section, parameterTitleRect, &titleTrim, &text);
+    if (!g_calibrationFullscreen || g_fullscreenParameterPanelVisible) {
+        graphics.DrawString(parameterTitle.c_str(), -1, &section, parameterTitleRect, &titleTrim, &text);
+    }
 
-    for (int row = 0; row < 8; ++row) {
+    for (int row = 0; row < 8 &&
+        (!g_calibrationFullscreen || g_fullscreenParameterPanelVisible); ++row) {
         int y = layout.rowY[row];
         Font labelFont(UI::FONT, 9, FontStyleRegular);
         graphics.DrawString(ParameterLabel(row), -1, &labelFont,
@@ -2912,6 +3304,7 @@ void DrawCalibrationWindow(Graphics& graphics, HWND hwnd) {
         std::wstring displayValue = CalibrationParameterValue(row);
         graphics.DrawString(displayValue.c_str(), -1, &valueFont, valueRect, &centered, &text);
     }
+    if (g_calibrationFullscreen) DrawFullscreenAddPanel(graphics, layout);
 }
 
 void UpdateCalibrationParameter(HWND hwnd, int row, int mouseX) {
@@ -2943,18 +3336,104 @@ void StepCalibrationParameter(int row, int direction) {
     else if (row == 7) ApplyLayer(g_crosshairLayer + direction);
 }
 
+static RECT* FullscreenPanelById(int panelId) {
+    if (panelId == 1) return &g_fullscreenParameterPanel;
+    if (panelId == 2) return &g_fullscreenLayerPanel;
+    if (panelId == 3) return &g_fullscreenAddPanel;
+    return nullptr;
+}
+
+static void BeginFullscreenPanelDrag(HWND hwnd, int panelId, const RECT& panel, int x, int y) {
+    g_fullscreenDraggingPanel = panelId;
+    g_fullscreenPanelDragOffset = {x - panel.left, y - panel.top};
+    SetCapture(hwnd);
+}
+
 bool HandleCalibrationMouseDown(HWND hwnd, int x, int y) {
-    if (g_calibrationFullscreen) return true;
     CalibrationLayout layout = GetCalibrationLayout(hwnd);
+    if (g_calibrationFullscreen) {
+        if (PtIn(layout.parameterToggle, x, y)) {
+            g_fullscreenParameterPanelVisible = !g_fullscreenParameterPanelVisible;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return true;
+        }
+        if (PtIn(layout.layerToggle, x, y)) {
+            g_fullscreenLayerPanelVisible = !g_fullscreenLayerPanelVisible;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return true;
+        }
+        if (PtIn(layout.addToggle, x, y)) {
+            g_fullscreenAddPanelVisible = !g_fullscreenAddPanelVisible;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return true;
+        }
+        if (PtIn(layout.exitFullscreenButton, x, y)) {
+            ToggleCalibrationFullscreen();
+            return true;
+        }
+        if (g_fullscreenAddPanelVisible) {
+            if (PtIn(layout.addCloseButton, x, y)) {
+                g_fullscreenAddPanelVisible = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return true;
+            }
+            if (PtIn(layout.addTitleBar, x, y)) {
+                BeginFullscreenPanelDrag(hwnd, 3, layout.addPanel, x, y);
+                return true;
+            }
+            if (PtIn(layout.addPanel, x, y)) {
+                int first = g_fullscreenAddScroll * std::max(1, layout.addColumns);
+                int visibleSlots = layout.addRows * layout.addColumns;
+                for (int slot = 0; slot < visibleSlots; ++slot) {
+                    int index = first + slot;
+                    if (index >= (int)g_crosshairs.size()) break;
+                    if (!PtIn(FullscreenAddItemRect(layout, slot), x, y)) continue;
+                    g_selectedLibraryIndex = index;
+                    AddLayerFromResource(index);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return true;
+                }
+                return true;
+            }
+        }
+        if (g_fullscreenLayerPanelVisible) {
+            if (PtIn(layout.layerCloseButton, x, y)) {
+                g_fullscreenLayerPanelVisible = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return true;
+            }
+            if (PtIn(layout.layerTitleBar, x, y)) {
+                BeginFullscreenPanelDrag(hwnd, 2, layout.layerPanel, x, y);
+                return true;
+            }
+        }
+        if (g_fullscreenParameterPanelVisible) {
+            if (PtIn(layout.parameterCloseButton, x, y)) {
+                g_fullscreenParameterPanelVisible = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return true;
+            }
+            if (PtIn(layout.parameterTitleBar, x, y)) {
+                BeginFullscreenPanelDrag(hwnd, 1, layout.parameterPanel, x, y);
+                return true;
+            }
+        }
+    }
     if (PtIn(layout.fullscreenButton, x, y)) {
         ToggleCalibrationFullscreen();
         return true;
     }
     if (PtIn(layout.addLayerButton, x, y)) {
-        SetMainPanel(UI::PanelId::Library);
+        if (g_calibrationFullscreen) {
+            g_fullscreenAddPanelVisible = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else {
+            SetMainPanel(UI::PanelId::Library);
+        }
         return true;
     }
-    for (int slot = 0; slot < layout.layerRows; ++slot) {
+    for (int slot = 0; slot < layout.layerRows &&
+        (!g_calibrationFullscreen || g_fullscreenLayerPanelVisible); ++slot) {
         int index = g_calibrationLayerScroll + slot;
         if (index >= (int)g_layers.size()) break;
         RECT rowRect = {layout.layerPanel.left + 10, layout.layerTop + slot * 54,
@@ -2972,7 +3451,8 @@ bool HandleCalibrationMouseDown(HWND hwnd, int x, int y) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return true;
     }
-    for (int row = 0; row < 8; ++row) {
+    for (int row = 0; row < 8 &&
+        (!g_calibrationFullscreen || g_fullscreenParameterPanelVisible); ++row) {
         RECT track = {layout.trackX, layout.rowY[row] - 14,
             layout.trackX + layout.trackW, layout.rowY[row] + 14};
         RECT minus = {layout.minusX, layout.rowY[row] - 14,
@@ -2991,16 +3471,37 @@ bool HandleCalibrationMouseDown(HWND hwnd, int x, int y) {
             return true;
         }
     }
-    return false;
+    return g_calibrationFullscreen;
 }
 
-bool HandleCalibrationMouseMove(HWND hwnd, int x) {
+bool HandleCalibrationMouseMove(HWND hwnd, int x, int y) {
+    if (g_fullscreenDraggingPanel > 0) {
+        RECT* panel = FullscreenPanelById(g_fullscreenDraggingPanel);
+        if (!panel) return false;
+        int width = panel->right - panel->left;
+        int height = panel->bottom - panel->top;
+        panel->left = x - g_fullscreenPanelDragOffset.x;
+        panel->top = y - g_fullscreenPanelDragOffset.y;
+        panel->right = panel->left + width;
+        panel->bottom = panel->top + height;
+        RECT client = {};
+        GetClientRect(hwnd, &client);
+        ClampFullscreenPanel(*panel, client);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
     if (g_calibrationDraggingRow < 0) return false;
     UpdateCalibrationParameter(hwnd, g_calibrationDraggingRow, x);
     return true;
 }
 
 bool HandleCalibrationMouseUp(HWND hwnd) {
+    if (g_fullscreenDraggingPanel > 0) {
+        g_fullscreenDraggingPanel = 0;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
     if (g_calibrationDraggingRow < 0) return false;
     g_calibrationDraggingRow = -1;
     if (GetCapture() == hwnd) ReleaseCapture();
@@ -3012,8 +3513,22 @@ bool HandleCalibrationMouseUp(HWND hwnd) {
 }
 
 bool HandleCalibrationMouseWheel(HWND hwnd, int delta) {
-    if (g_calibrationFullscreen) return false;
     CalibrationLayout layout = GetCalibrationLayout(hwnd);
+    if (g_calibrationFullscreen) {
+        POINT point = {};
+        GetCursorPos(&point);
+        ScreenToClient(hwnd, &point);
+        if (g_fullscreenAddPanelVisible && PtIn(layout.addPanel, point.x, point.y)) {
+            int totalRows = ((int)g_crosshairs.size() + std::max(1, layout.addColumns) - 1) /
+                std::max(1, layout.addColumns);
+            int maxScroll = std::max(0, totalRows - layout.addRows);
+            g_fullscreenAddScroll = std::max(0, std::min(maxScroll,
+                g_fullscreenAddScroll + (delta < 0 ? 1 : -1)));
+            InvalidateRect(hwnd, &layout.addPanel, FALSE);
+            return true;
+        }
+        if (!g_fullscreenLayerPanelVisible || !PtIn(layout.layerPanel, point.x, point.y)) return true;
+    }
     int maxScroll = std::max(0, (int)g_layers.size() - layout.layerRows);
     g_calibrationLayerScroll = std::max(0, std::min(maxScroll,
         g_calibrationLayerScroll + (delta < 0 ? 1 : -1)));
@@ -3027,10 +3542,16 @@ void ToggleCalibrationFullscreen() {
         GetWindowRect(g_hwndPreview, &g_mainWindowedRect);
         g_mainWindowedStyle = (DWORD)GetWindowLongPtr(g_hwndPreview, GWL_STYLE);
         g_calibrationFullscreen = true;
+        g_fullscreenParameterPanelVisible = true;
+        g_fullscreenLayerPanelVisible = true;
+        g_fullscreenAddPanelVisible = false;
+        g_fullscreenPanelLayoutInitialized = false;
+        g_fullscreenDraggingPanel = 0;
+        g_fullscreenAddScroll = 0;
         LayoutMainEditControls(g_hwndPreview);
         SetWindowLongPtr(g_hwndPreview, GWL_STYLE, WS_POPUP | WS_VISIBLE);
         MONITORINFO monitorInfo = {sizeof(MONITORINFO)};
-        HMONITOR monitor = MonitorFromWindow(g_hwndCrosshair, MONITOR_DEFAULTTOPRIMARY);
+        HMONITOR monitor = MonitorFromWindow(g_hwndPreview, MONITOR_DEFAULTTONEAREST);
         GetMonitorInfo(monitor, &monitorInfo);
         RECT monitorRect = monitorInfo.rcMonitor;
         SetWindowPos(g_hwndPreview, HWND_TOPMOST,
@@ -3039,6 +3560,9 @@ void ToggleCalibrationFullscreen() {
             SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     } else {
         g_calibrationFullscreen = false;
+        g_fullscreenAddPanelVisible = false;
+        g_fullscreenDraggingPanel = 0;
+        if (GetCapture() == g_hwndPreview) ReleaseCapture();
         SetWindowLongPtr(g_hwndPreview, GWL_STYLE,
             g_mainWindowedStyle ? g_mainWindowedStyle : WS_OVERLAPPEDWINDOW);
         RECT rect = g_mainWindowedRect;
@@ -3085,8 +3609,11 @@ LRESULT CALLBACK PixelPreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
         }
         case WM_LBUTTONDOWN: {
-            if (g_calibrationFullscreen) return 0;
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            if (g_calibrationFullscreen) {
+                HandleCalibrationMouseDown(hwnd, x, y);
+                return 0;
+            }
             CalibrationLayout layout = GetCalibrationLayout(hwnd);
             if (PtIn(layout.fullscreenButton, x, y)) { ToggleCalibrationFullscreen(); return 0; }
             if (PtIn(layout.libraryButton, x, y) || PtIn(layout.addLayerButton, x, y)) {
@@ -3135,32 +3662,17 @@ LRESULT CALLBACK PixelPreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
         }
         case WM_MOUSEMOVE:
-            if (g_calibrationDraggingRow >= 0) {
-                UpdateCalibrationParameter(hwnd, g_calibrationDraggingRow, GET_X_LPARAM(lParam));
-                return 0;
-            }
+            if (HandleCalibrationMouseMove(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
             return 0;
         case WM_LBUTTONUP:
-            if (g_calibrationDraggingRow >= 0) {
-                g_calibrationDraggingRow = -1;
-                if (GetCapture() == hwnd) ReleaseCapture();
-                RequestInteractiveRender(true);
-                UpdateEditControls();
-                SaveConfig();
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
+            HandleCalibrationMouseUp(hwnd);
             return 0;
         case WM_CAPTURECHANGED:
             g_calibrationDraggingRow = -1;
+            g_fullscreenDraggingPanel = 0;
             return 0;
         case WM_MOUSEWHEEL:
-            if (!g_calibrationFullscreen) {
-                CalibrationLayout layout = GetCalibrationLayout(hwnd);
-                int maxScroll = std::max(0, (int)g_layers.size() - layout.layerRows);
-                g_calibrationLayerScroll = std::max(0, std::min(maxScroll,
-                    g_calibrationLayerScroll + (GET_WHEEL_DELTA_WPARAM(wParam) < 0 ? 1 : -1)));
-                InvalidateRect(hwnd, &layout.layerPanel, FALSE);
-            }
+            HandleCalibrationMouseWheel(hwnd, GET_WHEEL_DELTA_WPARAM(wParam));
             return 0;
         case WM_KEYDOWN:
             if (wParam == VK_F11) { ToggleCalibrationFullscreen(); return 0; }
@@ -3193,6 +3705,8 @@ struct LibraryLayout {
     RECT content = {};
     RECT primaryTabs = {};
     RECT secondaryTabs = {};
+    RECT importButton = {};
+    RECT dropZone = {};
     int gridTop = 0;
 };
 
@@ -3210,7 +3724,13 @@ static LibraryLayout GetLibraryLayout(HWND hwnd) {
             layout.content.right, layout.primaryTabs.bottom + 42};
         layout.gridTop = layout.secondaryTabs.bottom + 16;
     } else {
-        layout.gridTop = layout.primaryTabs.bottom + 20;
+        int toolbarTop = layout.primaryTabs.bottom + 14;
+        int buttonWidth = std::min(168, std::max(136, (int)(layout.content.right - layout.content.left) / 4));
+        layout.importButton = {layout.content.left, toolbarTop,
+            layout.content.left + buttonWidth, toolbarTop + 42};
+        layout.dropZone = {layout.importButton.right + 12, toolbarTop,
+            layout.content.right, toolbarTop + 42};
+        layout.gridTop = layout.importButton.bottom + 16;
     }
     return layout;
 }
@@ -3245,6 +3765,14 @@ bool HandleLibraryCategoryClick(HWND hwnd, int x, int y) {
         return true;
     }
     return false;
+}
+
+bool HandleLibraryImportClick(HWND hwnd, int x, int y) {
+    if (g_currentTabIndex != 1) return false;
+    LibraryLayout layout = GetLibraryLayout(hwnd);
+    if (!PtIn(layout.importButton, x, y)) return false;
+    ChooseAndImportCustomCrosshairs(hwnd);
+    return true;
 }
 
 void PaintLibraryWindow(Graphics& graphics, HWND hwnd) {
@@ -3313,6 +3841,29 @@ void PaintLibraryWindow(Graphics& graphics, HWND hwnd) {
                 RectF((REAL)tab.left, (REAL)tab.top, (REAL)(tab.right - tab.left), (REAL)(tab.bottom - tab.top)),
                 &format, &brush);
         }
+    } else {
+        DrawIconCommandButton(graphics, layout.importButton, UI::IconId::Import, L"导入图片", true);
+
+        GraphicsPath dropPath;
+        UI::RoundedRect(dropPath, (REAL)layout.dropZone.left, (REAL)layout.dropZone.top,
+            (REAL)(layout.dropZone.right - layout.dropZone.left),
+            (REAL)(layout.dropZone.bottom - layout.dropZone.top), 6.0f);
+        SolidBrush dropFill(UI::ChromeColor(UI::SURFACE, 176));
+        Pen dropBorder(UI::BORDER, 1.0f);
+        dropBorder.SetDashStyle(DashStyleDash);
+        graphics.FillPath(&dropFill, &dropPath);
+        graphics.DrawPath(&dropBorder, &dropPath);
+        RECT dropIcon = {layout.dropZone.left + 12, layout.dropZone.top + 9,
+            layout.dropZone.left + 36, layout.dropZone.bottom - 9};
+        UI::DrawIcon(graphics, UI::IconId::Import, dropIcon, UI::TEXT_MUTED, 1.5f);
+        Font dropFont(UI::FONT, 8, FontStyleRegular);
+        SolidBrush dropText(UI::TEXT_MUTED);
+        StringFormat dropFormat;
+        dropFormat.SetLineAlignment(StringAlignmentCenter);
+        graphics.DrawString(L"将图片拖放到此处，可一次导入多张", -1, &dropFont,
+            RectF((REAL)layout.dropZone.left + 44, (REAL)layout.dropZone.top,
+                (REAL)(layout.dropZone.right - layout.dropZone.left - 54),
+                (REAL)(layout.dropZone.bottom - layout.dropZone.top)), &dropFormat, &dropText);
     }
 
     int available = layout.content.right - layout.content.left;
@@ -3375,12 +3926,14 @@ int HitLibraryItem(HWND hwnd, int x, int y) {
 }
 
 LRESULT CALLBACK LibraryWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam){switch(msg){
+    case WM_CREATE:DragAcceptFiles(hwnd,TRUE);return 0;
     case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT client;GetClientRect(hwnd,&client);if(EnsureUIBackBuffer(dc,client.right,client.bottom)){Graphics g(g_uiBufferDC);g.SetSmoothingMode(g_inSizeMove?SmoothingModeHighSpeed:SmoothingModeHighQuality);g.SetInterpolationMode(g_inSizeMove?InterpolationModeBilinear:InterpolationModeHighQualityBicubic);g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);PaintLibraryWindow(g,hwnd);BitBlt(dc,ps.rcPaint.left,ps.rcPaint.top,ps.rcPaint.right-ps.rcPaint.left,ps.rcPaint.bottom-ps.rcPaint.top,g_uiBufferDC,ps.rcPaint.left,ps.rcPaint.top,SRCCOPY);}EndPaint(hwnd,&ps);return 0;}
     case WM_ERASEBKGND:return 1;
     case WM_ENTERSIZEMOVE:g_inSizeMove=true;return 0;
     case WM_EXITSIZEMOVE:g_inSizeMove=false;RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_NOERASE);UpdateOverlayZOrder();return 0;
     case WM_GETMINMAXINFO:{MINMAXINFO* m=(MINMAXINFO*)lParam;m->ptMinTrackSize.x=620;m->ptMinTrackSize.y=420;return 0;}
-    case WM_LBUTTONDOWN:{int x=GET_X_LPARAM(lParam),y=GET_Y_LPARAM(lParam);if(HandleLibraryCategoryClick(hwnd,x,y))return 0;int index=HitLibraryItem(hwnd,x,y);if(index>=0){g_selectedLibraryIndex=index;SendMessage(g_hwndCrosshair,WM_PREVIEW_SELECT,index,0);InvalidateRect(hwnd,nullptr,FALSE);}return 0;}
+    case WM_LBUTTONDOWN:{int x=GET_X_LPARAM(lParam),y=GET_Y_LPARAM(lParam);if(HandleLibraryCategoryClick(hwnd,x,y))return 0;if(HandleLibraryImportClick(hwnd,x,y))return 0;int index=HitLibraryItem(hwnd,x,y);if(index>=0){g_selectedLibraryIndex=index;SendMessage(g_hwndCrosshair,WM_PREVIEW_SELECT,index,0);InvalidateRect(hwnd,nullptr,FALSE);}return 0;}
+    case WM_DROPFILES:if(g_currentTabIndex==1)HandleCustomCrosshairDrop(hwnd,(HDROP)wParam);else{DragFinish((HDROP)wParam);MessageBoxW(hwnd,L"请先切换到“自定义”分类，再拖入图片。",L"导入图片",MB_OK|MB_ICONINFORMATION);}return 0;
     case WM_RBUTTONDOWN:{int index=HitLibraryItem(hwnd,GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam));if(index>=0&&IsCustomCrosshair(index)){g_rightClickedCrosshairIndex=index;DeleteCustomCrosshair(index);InvalidateRect(hwnd,nullptr,FALSE);}return 0;}
     case WM_CLOSE:ShowWindow(hwnd,SW_HIDE);return 0;
     case WM_DESTROY:g_hwndLibrary=nullptr;return 0;}return DefWindowProc(hwnd,msg,wParam,lParam);}
@@ -4957,6 +5510,9 @@ void CreatePreviewWindow() {
 
     // 设置圆角与外观
     if (g_hwndPreview) {
+        DragAcceptFiles(g_hwndPreview, TRUE);
+        SendMessage(g_hwndPreview, WM_SETICON, ICON_BIG, (LPARAM)g_hAppIcon);
+        SendMessage(g_hwndPreview, WM_SETICON, ICON_SMALL, (LPARAM)g_hAppIconSmall);
         BOOL darkMode = UI::IsLightTheme() ? FALSE : TRUE;
         DwmSetWindowAttribute(g_hwndPreview, 20, &darkMode, sizeof(darkMode));
         // 设置窗口圆角（Windows 11）
@@ -5641,7 +6197,8 @@ void LoadConfig() {
     Color customBody = ReadThemeColor(L"CustomBodyColor", UI::CustomBodyColor(), g_configPath);
     Color customText = ReadThemeColor(L"CustomTextColor", UI::CustomTextColor(), g_configPath);
     UI::ApplyCustomTheme(customTop, customSidebar, customBody, customText);
-    int theme = GetPrivateProfileInt(L"Settings", L"Theme", 0, g_configPath.c_str());
+    int theme = GetPrivateProfileInt(L"Settings", L"Theme",
+        static_cast<int>(UI::ThemeId::Light), g_configPath.c_str());
     UI::ApplyTheme(static_cast<UI::ThemeId>(std::max(0,
         std::min(static_cast<int>(UI::ThemeId::Custom), theme))));
     UI::SetBackgroundOpacity(GetPrivateProfileInt(

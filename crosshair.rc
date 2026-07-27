@@ -4,4 +4,4 @@
 #include <windows.h>
 
 // 主程序图标
-IDI_MAINICON ICON "logo.ico"
+IDI_MAINICON ICON ".generated_app_icon.ico"
