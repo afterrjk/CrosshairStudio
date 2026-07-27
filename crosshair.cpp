@@ -28,6 +28,7 @@
 #include <memory>
 
 #include "ui_shell.h"
+#include "tray_menu.h"
 #include "image_analysis.h"
 #include "preset_store.h"
 
@@ -45,6 +46,7 @@ namespace fs = std::filesystem;
 
 // 全局变量
 HINSTANCE g_hInst = nullptr;
+HANDLE g_instanceMutex = nullptr;
 HICON g_hAppIcon = nullptr;
 HICON g_hAppIconSmall = nullptr;
 HWND g_hwndCrosshair = nullptr;
@@ -60,6 +62,16 @@ bool g_inSizeMove = false;
 UI::PanelId g_activePanel = UI::PanelId::Editor;
 int g_libraryScroll = 0;
 int g_settingsDragging = -1;
+float g_settingsScroll = 0.0f;
+float g_settingsScrollTarget = 0.0f;
+float g_settingsScrollStart = 0.0f;
+ULONGLONG g_settingsScrollAnimationStarted = 0;
+std::unique_ptr<Bitmap> g_settingsChromeCache;
+std::unique_ptr<Bitmap> g_settingsContentCache;
+int g_settingsCacheWidth = 0;
+int g_settingsCacheHeight = 0;
+bool g_settingsCacheDirty = true;
+bool g_closeMainPanelExits = false;
 RECT g_mainWindowedRect = {};
 DWORD g_mainWindowedStyle = 0;
 HBRUSH g_uiEditBrush = nullptr;
@@ -72,6 +84,31 @@ std::wstring g_resourceDir;
 std::wstring g_presetsDir;
 // 当前选中的预设名（用于重命名/删除）
 std::wstring g_currentPresetName;
+
+struct HotkeyBinding {
+    UINT modifiers = 0;
+    UINT virtualKey = 0;
+};
+
+enum HotkeyAction {
+    HOTKEY_TOGGLE = 0,
+    HOTKEY_PREVIOUS_PRESET = 1,
+    HOTKEY_NEXT_PRESET = 2,
+    HOTKEY_ACTION_COUNT = 3,
+};
+
+const HotkeyBinding g_defaultHotkeys[HOTKEY_ACTION_COUNT] = {
+    {MOD_CONTROL | MOD_SHIFT, 'C'},
+    {MOD_CONTROL | MOD_SHIFT, VK_F11},
+    {MOD_CONTROL | MOD_SHIFT, VK_F12},
+};
+HotkeyBinding g_hotkeys[HOTKEY_ACTION_COUNT] = {
+    {MOD_CONTROL | MOD_SHIFT, 'C'},
+    {MOD_CONTROL | MOD_SHIFT, VK_F11},
+    {MOD_CONTROL | MOD_SHIFT, VK_F12},
+};
+bool g_hotkeyRegistered[HOTKEY_ACTION_COUNT] = {};
+int g_hotkeyCapture = -1;
 
 // 准心图片映射
 struct CrosshairInfo {
@@ -618,7 +655,18 @@ const UINT TIMER_RESET_ANIM = 101;
 const UINT TIMER_KEEP_TOPMOST = 102;  // 保持置顶定时器
 const UINT TIMER_GIF_ANIM = 103;  // GIF动画定时器
 const UINT TIMER_INTERACTIVE_RENDER = 104;
+const UINT TIMER_UI_FEEDBACK = 105;
+const UINT TIMER_SETTINGS_SCROLL = 106;
 const float RESET_ROTATION_SPEED = 30.0f;  // 每帧旋转角度
+
+RECT g_interactionHoverRect = {};
+RECT g_interactionPressedRect = {};
+RECT g_interactionPulseRect = {};
+POINT g_interactionPulsePoint = {};
+bool g_hasInteractionHover = false;
+bool g_hasInteractionPress = false;
+bool g_interactionPulseActive = false;
+ULONGLONG g_interactionPulseStarted = 0;
 
 // GIF动画相关
 int g_gifCurrentFrame = 0;  // 当前GIF帧索引
@@ -657,16 +705,19 @@ const wchar_t* PRESET_MANAGER_CLASS_NAME = L"CrosshairPresetManagerClass";
 const UINT WM_TRAYICON = WM_USER + 1;
 const UINT WM_PREVIEW_SELECT = WM_USER + 2;
 const UINT WM_INTERACTIVE_RENDER_COMPLETE = WM_APP + 10;
+const UINT WM_SHOW_EXISTING_INSTANCE = WM_APP + 11;
 const UINT TRAY_ID = 1;
 const UINT IDM_TOGGLE = 1001;
 const UINT IDM_EXIT = 1002;
 const UINT IDM_SHOW_SETTINGS = 1003;
+const UINT IDM_OPEN_SETTINGS = 1004;
 const UINT IDM_CROSSHAIR_BASE = 2000;
 const UINT IDM_COLOR_BASE = 3000;
 const UINT IDM_DELETE_CROSSHAIR = 4001;
+const UINT IDM_PRESET_BASE = 5000;
 
 // 热键ID
-const int HOTKEY_ID = 1;
+const int HOTKEY_ID_BASE = 1;
 
 // 函数声明
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -681,6 +732,11 @@ void ShowDeleteMenu(HWND hwnd, int x, int y);
 void LoadCrosshairImages();
 void CreateTrayIcon(HWND hwnd);
 void ShowContextMenu(HWND hwnd);
+void WakeMainWindow();
+void CyclePreset(int direction);
+bool RegisterConfiguredHotkeys();
+void UnregisterConfiguredHotkeys();
+std::wstring HotkeyBindingText(const HotkeyBinding& binding);
 void SetCrosshair(int index);
 void ToggleVisibility();
 void CenterWindow(HWND hwnd);
@@ -698,6 +754,7 @@ void CloseCalibrationWindow();
 void ToggleCalibrationFullscreen();
 void SetMainPanel(UI::PanelId panel);
 void DrawSettingsPanel(Graphics& graphics, HWND hwnd);
+void InvalidateSettingsRenderCache();
 void DrawApplicationShell(Graphics& graphics, HWND hwnd);
 void PaintLibraryWindow(Graphics& graphics, HWND hwnd);
 void PaintPresetManager(Graphics& graphics, HWND hwnd);
@@ -714,6 +771,14 @@ bool HandleCalibrationMouseWheel(HWND hwnd, int delta);
 bool HandleSettingsMouseDown(HWND hwnd, int x, int y);
 bool HandleSettingsMouseMove(HWND hwnd, int x);
 bool HandleSettingsMouseUp(HWND hwnd);
+static void ScrollSettingsTo(HWND hwnd, float target, bool animate = true);
+bool HandleHotkeyCapture(HWND hwnd, WPARAM virtualKey);
+void CancelHotkeyCapture();
+void BeginInteractionFeedback(HWND hwnd, int x, int y);
+void EndInteractionFeedback(HWND hwnd, int x, int y);
+void UpdateInteractionHover(HWND hwnd, int x, int y);
+void ClearInteractionHover(HWND hwnd);
+void DrawInteractionFeedback(Graphics& graphics);
 void InvalidatePixelPreviews();
 void ApplyColorToCrosshair();
 void DrawColoredImage(Graphics& graphics, Image* img, int x, int y, int width, int height, const Color& tintColor, float opacity = 1.0f);
@@ -864,10 +929,38 @@ void RequestInteractiveRender(bool force = false) {
     g_interactiveRenderTimerArmed = true;
 }
 
+static void ActivateExistingInstance() {
+    HWND overlay = FindWindowW(CLASS_NAME, L"屏幕准心");
+    if (overlay) PostMessageW(overlay, WM_SHOW_EXISTING_INSTANCE, 0, 0);
+
+    HWND mainWindow = nullptr;
+    for (int attempt = 0; attempt < 40 && !mainWindow; ++attempt) {
+        mainWindow = FindWindowW(PREVIEW_CLASS_NAME, L"Crosshair Studio - 准心编辑器");
+        if (!mainWindow) Sleep(25);
+    }
+    if (!mainWindow) return;
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(mainWindow, &processId);
+    if (processId) AllowSetForegroundWindow(processId);
+    ShowWindowAsync(mainWindow, IsIconic(mainWindow) ? SW_RESTORE : SW_SHOW);
+    BringWindowToTop(mainWindow);
+    SetForegroundWindow(mainWindow);
+}
+
 // 主函数
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     SetProcessDPIAware();
     g_hInst = hInstance;
+
+    g_instanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\CrosshairStudio.SingleInstance.v1");
+    if (!g_instanceMutex) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_instanceMutex);
+        g_instanceMutex = nullptr;
+        ActivateExistingInstance();
+        return 0;
+    }
     
     // 获取程序所在目录并设置配置文件路径
     wchar_t exePath[MAX_PATH];
@@ -1080,13 +1173,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     PostMessage(g_hwndCrosshair, WM_COMMAND, MAKEWPARAM(IDM_SHOW_SETTINGS, 0), 0);
     
 
-    // 注册全局热键 Ctrl+Shift+C
-    RegisterHotKey(g_hwndCrosshair, HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, 'C');
+    RegisterConfiguredHotkeys();
     
     // 显示通知
     g_nid.uFlags |= NIF_INFO;
     wcscpy_s(g_nid.szInfoTitle, L"屏幕准心");
-    wcscpy_s(g_nid.szInfo, L"程序已启动\n按 Ctrl+Shift+C 显示/隐藏准心\n点击托盘图标打开设置窗口");
+    std::wstring startupTip = L"程序已启动\n" + HotkeyBindingText(g_hotkeys[HOTKEY_TOGGLE]) +
+        L" 显示/隐藏准心\n单击托盘图标打开主窗口";
+    wcsncpy_s(g_nid.szInfo, startupTip.c_str(), _TRUNCATE);
     g_nid.dwInfoFlags = NIIF_INFO;
     Shell_NotifyIcon(NIM_MODIFY, &g_nid);
     
@@ -1099,7 +1193,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     
     // 清理
     WaitForInteractiveRenderWorker();
-    UnregisterHotKey(g_hwndCrosshair, HOTKEY_ID);
+    UnregisterConfiguredHotkeys();
     Shell_NotifyIcon(NIM_DELETE, &g_nid);
     // 停止GIF动画定时器
     if (g_hwndCrosshair) {
@@ -1147,7 +1241,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         DeleteObject(g_uiEditFont);
         g_uiEditFont = nullptr;
     }
+    InvalidateSettingsRenderCache();
     GdiplusShutdown(gdiplusToken);
+    if (g_instanceMutex) {
+        ReleaseMutex(g_instanceMutex);
+        CloseHandle(g_instanceMutex);
+        g_instanceMutex = nullptr;
+    }
     
     return (int)msg.wParam;
 }
@@ -1162,17 +1262,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             EndPaint(hwnd, &ps);
             return 0;
         }
+
+        case WM_MEASUREITEM:
+            if (TrayMenu::HandleMeasureItem(reinterpret_cast<MEASUREITEMSTRUCT*>(lParam))) return TRUE;
+            break;
+
+        case WM_DRAWITEM:
+            if (TrayMenu::HandleDrawItem(reinterpret_cast<DRAWITEMSTRUCT*>(lParam))) return TRUE;
+            break;
         
         case WM_TRAYICON: {
             if (lParam == WM_RBUTTONUP) {
-                // 右键点击托盘图标，显示菜单
                 ShowContextMenu(hwnd);
-            } else if (lParam == WM_LBUTTONDBLCLK) {
-                // 双击托盘图标，打开设置窗口
-                ShowPreviewWindow();
+            } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK || lParam == NIN_SELECT) {
+                WakeMainWindow();
             }
             return 0;
         }
+
+        case WM_SHOW_EXISTING_INSTANCE:
+            WakeMainWindow();
+            return 0;
         
         case WM_COMMAND: {
             int wmId = LOWORD(wParam);
@@ -1181,6 +1291,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 ToggleVisibility();
             } else if (wmId == IDM_SHOW_SETTINGS) {
                 ShowPreviewWindow();
+            } else if (wmId == IDM_OPEN_SETTINGS) {
+                WakeMainWindow();
+                SetMainPanel(UI::PanelId::Settings);
             } else if (wmId == IDM_EXIT) {
                 PostQuitMessage(0);
             } else if (wmId >= IDM_CROSSHAIR_BASE && wmId < IDM_CROSSHAIR_BASE + 1000) {
@@ -1229,9 +1342,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         
         case WM_HOTKEY: {
-            if (wParam == HOTKEY_ID) {
-                ToggleVisibility();
-            }
+            int action = (int)wParam - HOTKEY_ID_BASE;
+            if (action == HOTKEY_TOGGLE) ToggleVisibility();
+            else if (action == HOTKEY_PREVIOUS_PRESET) CyclePreset(-1);
+            else if (action == HOTKEY_NEXT_PRESET) CyclePreset(1);
             return 0;
         }
 
@@ -1601,7 +1715,7 @@ void CreateTrayIcon(HWND hwnd) {
     g_nid.uCallbackMessage = WM_TRAYICON;
     
     g_nid.hIcon = g_hAppIconSmall ? g_hAppIconSmall : LoadIcon(nullptr, IDI_APPLICATION);
-    wcscpy_s(g_nid.szTip, L"屏幕准心 - 双击打开设置，右键打开菜单");
+    wcscpy_s(g_nid.szTip, L"Crosshair Studio - 单击打开，右键选择预设");
     
     Shell_NotifyIcon(NIM_ADD, &g_nid);
 }
@@ -1610,21 +1724,210 @@ void CreateTrayIcon(HWND hwnd) {
 void ShowContextMenu(HWND hwnd) {
     POINT pt;
     GetCursorPos(&pt);
-    
-    HMENU hMenu = CreatePopupMenu();
-    
-    // 添加三个菜单项
-    AppendMenu(hMenu, MF_STRING, IDM_TOGGLE, g_bVisible ? L"隐藏准心" : L"显示准心");
-    AppendMenu(hMenu, MF_STRING, IDM_SHOW_SETTINGS, L"应用程序");
-    AppendMenu(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenu(hMenu, MF_STRING, IDM_EXIT, L"退出");
-    
-    // 显示菜单
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
-    PostMessage(hwnd, WM_NULL, 0, 0);
-    
-    DestroyMenu(hMenu);
+    std::vector<std::wstring> presets = ListPresets();
+    std::sort(presets.begin(), presets.end());
+
+    UINT command = TrayMenu::Show(hwnd, pt, g_bVisible, presets, g_currentPresetName,
+        IDM_TOGGLE, IDM_OPEN_SETTINGS, IDM_EXIT, IDM_PRESET_BASE);
+
+    if (command == IDM_TOGGLE) ToggleVisibility();
+    else if (command == IDM_OPEN_SETTINGS) {
+        WakeMainWindow();
+        SetMainPanel(UI::PanelId::Settings);
+    }
+    else if (command == IDM_EXIT) PostQuitMessage(0);
+    else if (command >= IDM_PRESET_BASE && command < IDM_PRESET_BASE + presets.size()) {
+        const std::wstring& name = presets[command - IDM_PRESET_BASE];
+        if (LoadPreset(name)) {
+            g_currentPresetName = name;
+            g_presetManagerItems = presets;
+            g_presetManagerSelection = (int)(command - IDM_PRESET_BASE);
+            UpdateEditControls();
+            if (g_hwndPreview) InvalidateRect(g_hwndPreview, nullptr, FALSE);
+        }
+    }
+
+}
+
+void WakeMainWindow() {
+    ShowPreviewWindow();
+    if (!g_hwndPreview) return;
+    ShowWindow(g_hwndPreview, IsIconic(g_hwndPreview) ? SW_RESTORE : SW_SHOW);
+    SetWindowPos(g_hwndPreview, HWND_TOP, 0, 0, 0, 0,
+        SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+    BringWindowToTop(g_hwndPreview);
+    SetForegroundWindow(g_hwndPreview);
+    FlashWindow(g_hwndPreview, FALSE);
+}
+
+static bool ApplyPresetByName(const std::wstring& name) {
+    if (!LoadPreset(name)) return false;
+    g_currentPresetName = name;
+    g_presetManagerItems = ListPresets();
+    std::sort(g_presetManagerItems.begin(), g_presetManagerItems.end());
+    g_presetManagerSelection = -1;
+    for (int index = 0; index < (int)g_presetManagerItems.size(); ++index) {
+        if (_wcsicmp(g_presetManagerItems[index].c_str(), name.c_str()) == 0) {
+            g_presetManagerSelection = index;
+            break;
+        }
+    }
+    UpdateEditControls();
+    if (g_hwndPreview) InvalidateRect(g_hwndPreview, nullptr, FALSE);
+    return true;
+}
+
+void CyclePreset(int direction) {
+    std::vector<std::wstring> presets = ListPresets();
+    std::sort(presets.begin(), presets.end());
+    if (presets.empty()) {
+        NotifyUser(L"预设准星", L"当前还没有已保存的预设");
+        return;
+    }
+    int current = -1;
+    for (int index = 0; index < (int)presets.size(); ++index) {
+        if (_wcsicmp(presets[index].c_str(), g_currentPresetName.c_str()) == 0) {
+            current = index;
+            break;
+        }
+    }
+    int next = direction < 0
+        ? (current < 0 ? (int)presets.size() - 1 : (current - 1 + (int)presets.size()) % (int)presets.size())
+        : (current < 0 ? 0 : (current + 1) % (int)presets.size());
+    if (ApplyPresetByName(presets[next])) {
+        NotifyUser(L"预设准星", L"已应用「" + presets[next] + L"」");
+    }
+}
+
+void UnregisterConfiguredHotkeys() {
+    if (!g_hwndCrosshair) return;
+    for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) {
+        UnregisterHotKey(g_hwndCrosshair, HOTKEY_ID_BASE + index);
+        g_hotkeyRegistered[index] = false;
+    }
+}
+
+bool RegisterConfiguredHotkeys() {
+    if (!g_hwndCrosshair) return false;
+    UnregisterConfiguredHotkeys();
+    bool allRegistered = true;
+    for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) {
+        g_hotkeyRegistered[index] = RegisterHotKey(g_hwndCrosshair, HOTKEY_ID_BASE + index,
+            g_hotkeys[index].modifiers | MOD_NOREPEAT, g_hotkeys[index].virtualKey) != FALSE;
+        allRegistered = allRegistered && g_hotkeyRegistered[index];
+    }
+    return allRegistered;
+}
+
+static bool RestoreDefaultHotkeys(HWND hwnd) {
+    HotkeyBinding previous[HOTKEY_ACTION_COUNT] = {};
+    for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) previous[index] = g_hotkeys[index];
+
+    g_hotkeyCapture = -1;
+    UnregisterConfiguredHotkeys();
+    for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) g_hotkeys[index] = g_defaultHotkeys[index];
+    if (!RegisterConfiguredHotkeys()) {
+        for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) g_hotkeys[index] = previous[index];
+        RegisterConfiguredHotkeys();
+        MessageBoxW(hwnd, L"默认快捷键中的某个组合键已被系统或其他程序占用，已保留当前设置。",
+            L"恢复默认快捷键", MB_OK | MB_ICONWARNING);
+        InvalidateSettingsRenderCache();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return false;
+    }
+
+    SaveConfig();
+    InvalidateSettingsRenderCache();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+static bool IsExtendedVirtualKey(UINT virtualKey) {
+    return virtualKey == VK_LEFT || virtualKey == VK_RIGHT || virtualKey == VK_UP ||
+        virtualKey == VK_DOWN || virtualKey == VK_PRIOR || virtualKey == VK_NEXT ||
+        virtualKey == VK_HOME || virtualKey == VK_END || virtualKey == VK_INSERT ||
+        virtualKey == VK_DELETE || virtualKey == VK_DIVIDE || virtualKey == VK_NUMLOCK;
+}
+
+std::wstring HotkeyBindingText(const HotkeyBinding& binding) {
+    std::wstring text;
+    if (binding.modifiers & MOD_CONTROL) text += L"Ctrl + ";
+    if (binding.modifiers & MOD_ALT) text += L"Alt + ";
+    if (binding.modifiers & MOD_SHIFT) text += L"Shift + ";
+    if (binding.modifiers & MOD_WIN) text += L"Win + ";
+
+    if (binding.virtualKey >= 'A' && binding.virtualKey <= 'Z') {
+        text.push_back((wchar_t)binding.virtualKey);
+    } else if (binding.virtualKey >= '0' && binding.virtualKey <= '9') {
+        text.push_back((wchar_t)binding.virtualKey);
+    } else if (binding.virtualKey >= VK_F1 && binding.virtualKey <= VK_F24) {
+        text += L"F" + std::to_wstring(binding.virtualKey - VK_F1 + 1);
+    } else {
+        UINT scanCode = MapVirtualKeyW(binding.virtualKey, MAPVK_VK_TO_VSC);
+        LONG keyData = (LONG)(scanCode << 16);
+        if (IsExtendedVirtualKey(binding.virtualKey)) keyData |= 1 << 24;
+        wchar_t keyName[64] = {};
+        if (GetKeyNameTextW(keyData, keyName, _countof(keyName)) > 0) text += keyName;
+        else text += L"VK " + std::to_wstring(binding.virtualKey);
+    }
+    return text;
+}
+
+void CancelHotkeyCapture() {
+    if (g_hotkeyCapture < 0) return;
+    g_hotkeyCapture = -1;
+    RegisterConfiguredHotkeys();
+    InvalidateSettingsRenderCache();
+    if (g_hwndPreview) InvalidateRect(g_hwndPreview, nullptr, FALSE);
+}
+
+bool HandleHotkeyCapture(HWND hwnd, WPARAM virtualKey) {
+    if (g_hotkeyCapture < 0) return false;
+    if (virtualKey == VK_ESCAPE) {
+        CancelHotkeyCapture();
+        return true;
+    }
+    if (virtualKey == VK_CONTROL || virtualKey == VK_LCONTROL || virtualKey == VK_RCONTROL ||
+        virtualKey == VK_SHIFT || virtualKey == VK_LSHIFT || virtualKey == VK_RSHIFT ||
+        virtualKey == VK_MENU || virtualKey == VK_LMENU || virtualKey == VK_RMENU ||
+        virtualKey == VK_LWIN || virtualKey == VK_RWIN) return true;
+
+    UINT modifiers = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) modifiers |= MOD_CONTROL;
+    if (GetKeyState(VK_MENU) & 0x8000) modifiers |= MOD_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000) modifiers |= MOD_SHIFT;
+    if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) modifiers |= MOD_WIN;
+    if (modifiers == 0) {
+        MessageBoxW(hwnd, L"快捷键必须包含 Ctrl、Alt、Shift 或 Win 中的至少一个修饰键。",
+            L"设置快捷键", MB_OK | MB_ICONINFORMATION);
+        return true;
+    }
+
+    HotkeyBinding candidate = {modifiers, (UINT)virtualKey};
+    for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) {
+        if (index != g_hotkeyCapture && g_hotkeys[index].modifiers == candidate.modifiers &&
+            g_hotkeys[index].virtualKey == candidate.virtualKey) {
+            MessageBoxW(hwnd, L"这个组合键已经分配给其他功能。", L"设置快捷键",
+                MB_OK | MB_ICONWARNING);
+            return true;
+        }
+    }
+
+    int capture = g_hotkeyCapture;
+    HotkeyBinding previous = g_hotkeys[capture];
+    g_hotkeys[capture] = candidate;
+    g_hotkeyCapture = -1;
+    if (!RegisterConfiguredHotkeys()) {
+        g_hotkeys[capture] = previous;
+        RegisterConfiguredHotkeys();
+        MessageBoxW(hwnd, L"该组合键已被系统或其他程序占用，请选择其他组合键。",
+            L"设置快捷键", MB_OK | MB_ICONWARNING);
+    } else {
+        SaveConfig();
+    }
+    InvalidateSettingsRenderCache();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
 }
 
 // 设置准心
@@ -2137,6 +2440,17 @@ void LayoutMainEditControls(HWND hwnd) {
     }
 }
 
+static void RefreshVisibleEditControls() {
+    HWND edits[] = {g_hEditScale, g_hEditOffsetX, g_hEditOffsetY, g_hEditRotation,
+        g_hEditHorizontalCompression, g_hEditVerticalCompression, g_hEditOpacity,
+        g_hEditLayer, g_hEditPresetName};
+    for (HWND edit : edits) {
+        if (!edit || !IsWindowVisible(edit)) continue;
+        RedrawWindow(edit, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+    }
+}
+
 void DrawPixelAccurateCanvas(Graphics& graphics, const RECT& viewport, bool drawSurface = true) {
     int width = viewport.right - viewport.left;
     int height = viewport.bottom - viewport.top;
@@ -2382,8 +2696,8 @@ void DrawModernMain(Graphics& graphics, HWND hwnd) {
         }
         Font small(UI::FONT, 7, FontStyleBold); SolidBrush state(layer.visible?UI::ACCENT:UI::TEXT_MUTED);
         graphics.DrawString(layer.visible?L"ON":L"OFF",-1,&small,PointF((float)(card.left+5),(float)(card.top+3)),&state);
-        RECT deleteRect = {card.right - 20, card.top + 2, card.right - 2, card.top + 20};
-        UI::DrawIcon(graphics, UI::IconId::Delete, deleteRect, UI::TEXT_MUTED, 1.2f);
+        RECT deleteRect = {card.right - 29, card.top + 1, card.right - 2, card.top + 28};
+        UI::DrawIcon(graphics, UI::IconId::Delete, deleteRect, UI::TEXT_MUTED, 1.7f);
         layerX += 66;
     }
     RECT add = { layout.layerArea.right - 40, layout.layerArea.top + 20, layout.layerArea.right, layout.layerArea.top + 60 };
@@ -2466,6 +2780,7 @@ bool HandleParameterEdit(HWND from) {
 }
 
 void SetMainPanel(UI::PanelId panel) {
+    if (g_hotkeyCapture >= 0 && panel != UI::PanelId::Settings) CancelHotkeyCapture();
     if (panel == UI::PanelId::Calibration && !g_calibrationActive) {
         g_calibrationActive = true;
         g_bPixelPreviewVisible = true;
@@ -2476,10 +2791,13 @@ void SetMainPanel(UI::PanelId panel) {
         CloseCalibrationWindow();
     }
     g_activePanel = panel;
+    if (panel == UI::PanelId::Settings) InvalidateSettingsRenderCache();
     if (panel == UI::PanelId::Presets) RefreshPresetManager();
+    if (panel == UI::PanelId::Editor) UpdateEditControls();
     if (g_hwndPreview) {
         LayoutMainEditControls(g_hwndPreview);
         InvalidateRect(g_hwndPreview, nullptr, FALSE);
+        RefreshVisibleEditControls();
         SetFocus(g_hwndPreview);
     }
 }
@@ -2519,9 +2837,17 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     else if (parameterOnly) DrawFastParameterPanel(graphics, layout);
                     else if (previewOnly) DrawPreviewPanel(graphics, layout.preview, true);
                     else DrawModernMain(graphics, hwnd);
+                } else if (g_activePanel == UI::PanelId::Settings) {
+                    GraphicsState settingsPaint = graphics.Save();
+                    graphics.SetClip(Rect(paint.rcPaint.left, paint.rcPaint.top,
+                        paint.rcPaint.right - paint.rcPaint.left,
+                        paint.rcPaint.bottom - paint.rcPaint.top), CombineModeReplace);
+                    DrawSettingsPanel(graphics, hwnd);
+                    graphics.Restore(settingsPaint);
                 } else {
                     DrawApplicationShell(graphics, hwnd);
                 }
+                DrawInteractionFeedback(graphics);
                 BitBlt(dc, paint.rcPaint.left, paint.rcPaint.top,
                     paint.rcPaint.right - paint.rcPaint.left, paint.rcPaint.bottom - paint.rcPaint.top,
                     g_uiBufferDC, paint.rcPaint.left, paint.rcPaint.top, SRCCOPY);
@@ -2560,6 +2886,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             HDC dc = (HDC)wParam;
             SetTextColor(dc, RGB(UI::TEXT.GetR(), UI::TEXT.GetG(), UI::TEXT.GetB()));
             SetBkColor(dc, RGB(UI::SURFACE_ALT.GetR(), UI::SURFACE_ALT.GetG(), UI::SURFACE_ALT.GetB()));
+            SetBkMode(dc, OPAQUE);
             if (!g_uiEditBrush) {
                 g_uiEditBrush = CreateSolidBrush(RGB(UI::SURFACE_ALT.GetR(),
                     UI::SURFACE_ALT.GetG(), UI::SURFACE_ALT.GetB()));
@@ -2568,6 +2895,8 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         case WM_SIZE:
             LayoutMainEditControls(hwnd);
+            RefreshVisibleEditControls();
+            if (g_activePanel == UI::PanelId::Settings) InvalidateSettingsRenderCache();
             if (!g_inSizeMove) InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_ENTERSIZEMOVE:
@@ -2577,6 +2906,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_inSizeMove = false;
             LayoutMainEditControls(hwnd);
             RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            RefreshVisibleEditControls();
             UpdateOverlayZOrder();
             return 0;
         case WM_GETMINMAXINFO: {
@@ -2607,6 +2937,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         }
         case WM_LBUTTONDOWN: {
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            BeginInteractionFeedback(hwnd, x, y);
             if (g_calibrationFullscreen) {
                 SetFocus(hwnd);
                 HandleCalibrationMouseDown(hwnd, x, y);
@@ -2726,7 +3057,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
             int layerX=layout.layerArea.left;
             for(int i=0;i<(int)g_layers.size();++i){RECT card={layerX,layout.layerArea.top,layerX+60,layout.layerArea.bottom};
-                if(card.right>layout.layerArea.right-46)break;if(PtIn(card,x,y)){if(x>=card.right-18&&y<card.top+20){RemoveLayerAt(i);}
+                if(card.right>layout.layerArea.right-46)break;if(PtIn(card,x,y)){if(x>=card.right-29&&y<card.top+29){RemoveLayerAt(i);}
                     else if(y<card.top+22){g_layers[i].visible=!g_layers[i].visible;RequestInteractiveRender(true);SaveConfig();}
                     else{g_selectedLayer=i;SyncGlobalsFromSelectedLayer();UpdateEditControls();RequestInteractiveRender(true);}InvalidateRect(hwnd,nullptr,FALSE);return 0;}layerX+=66;}
             RECT add={layout.layerArea.right-40,layout.layerArea.top+20,layout.layerArea.right,layout.layerArea.top+60};
@@ -2755,6 +3086,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
         case WM_MOUSEMOVE: {
+            UpdateInteractionHover(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (g_activePanel == UI::PanelId::Settings && HandleSettingsMouseMove(
                 hwnd, GET_X_LPARAM(lParam))) return 0;
             if (g_activePanel == UI::PanelId::Calibration && HandleCalibrationMouseMove(
@@ -2779,6 +3111,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
         case WM_LBUTTONUP:
+            EndInteractionFeedback(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (HandleSettingsMouseUp(hwnd)) return 0;
             if (g_activePanel == UI::PanelId::Calibration && HandleCalibrationMouseUp(hwnd)) return 0;
             if (g_draggingPreviewSplitter) {
@@ -2794,6 +3127,42 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 g_isDraggingOpacitySlider=g_isDraggingLayerSlider=false;ReleaseCapture();
                 if(!movedSurface)RequestInteractiveRender(true);else InvalidateMainPreview();UpdateEditControls();SaveConfig();}
             return 0;
+        case WM_MOUSELEAVE:
+            ClearInteractionHover(hwnd);
+            return 0;
+        case WM_TIMER:
+            if (wParam == TIMER_SETTINGS_SCROLL) {
+                constexpr float durationMs = 220.0f;
+                float elapsed = (float)(GetTickCount64() - g_settingsScrollAnimationStarted);
+                float progress = std::max(0.0f, std::min(1.0f, elapsed / durationMs));
+                float remaining = 1.0f - progress;
+                float eased = 1.0f - remaining * remaining * remaining;
+                g_settingsScroll = g_settingsScrollStart +
+                    (g_settingsScrollTarget - g_settingsScrollStart) * eased;
+                if (progress >= 1.0f) {
+                    g_settingsScroll = g_settingsScrollTarget;
+                    KillTimer(hwnd, TIMER_SETTINGS_SCROLL);
+                }
+                UI::ShellLayout shell = UI::GetShellLayout(hwnd);
+                RECT viewport = {shell.content.left, shell.content.top + 52,
+                    shell.content.right, shell.content.bottom};
+                InvalidateRect(hwnd, &viewport, FALSE);
+                if (progress >= 1.0f) {
+                    RECT navigation = {shell.content.left, shell.content.top,
+                        shell.content.right, shell.content.top + 42};
+                    InvalidateRect(hwnd, &navigation, FALSE);
+                }
+                return 0;
+            }
+            if (wParam == TIMER_UI_FEEDBACK) {
+                if (GetTickCount64() - g_interactionPulseStarted >= 180) {
+                    KillTimer(hwnd, TIMER_UI_FEEDBACK);
+                    g_interactionPulseActive = false;
+                }
+                InvalidateRect(hwnd, &g_interactionPulseRect, FALSE);
+                return 0;
+            }
+            break;
         case WM_RBUTTONDOWN:
             if (g_activePanel == UI::PanelId::Library) {
                 int index = HitLibraryItem(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
@@ -2823,11 +3192,22 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (g_activePanel == UI::PanelId::Settings) {
+                float delta = (float)GET_WHEEL_DELTA_WPARAM(wParam);
+                ClearInteractionHover(hwnd);
+                ScrollSettingsTo(hwnd, g_settingsScrollTarget - delta * 0.75f);
+                return 0;
+            }
             break;
         case WM_CAPTURECHANGED:
             g_calibrationDraggingRow = -1;
             g_fullscreenDraggingPanel = 0;
             g_settingsDragging = -1;
+            if (g_hasInteractionPress) {
+                RECT pressed = g_interactionPressedRect;
+                g_hasInteractionPress = false;
+                InvalidateRect(hwnd, &pressed, FALSE);
+            }
             if (g_draggingPreviewSplitter) {
                 g_draggingPreviewSplitter = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -2843,6 +3223,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             return 0;
         case WM_KEYDOWN:
+            if (HandleHotkeyCapture(hwnd, wParam)) return 0;
             if(wParam==VK_RETURN){SetFocus(hwnd);return 0;}
             if (wParam == VK_F11 && g_calibrationActive) { ToggleCalibrationFullscreen(); return 0; }
             if (wParam == VK_ESCAPE) {
@@ -2853,15 +3234,22 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             break;
         case WM_SYSKEYDOWN:
+            if (HandleHotkeyCapture(hwnd, wParam)) return 0;
             if (wParam == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000) && g_calibrationActive) {
                 ToggleCalibrationFullscreen();
                 return 0;
             }
             break;
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && g_hotkeyCapture >= 0) CancelHotkeyCapture();
+            break;
         case WM_CLOSE:
-            HidePreviewWindow();
+            if (g_closeMainPanelExits) PostQuitMessage(0);
+            else HidePreviewWindow();
             return 0;
         case WM_DESTROY:
+            KillTimer(hwnd, TIMER_UI_FEEDBACK);
+            KillTimer(hwnd, TIMER_SETTINGS_SCROLL);
             if (g_uiEditBrush) { DeleteObject(g_uiEditBrush); g_uiEditBrush = nullptr; }
             g_hwndPreview=nullptr;g_bPreviewWindowVisible=false;
             return 0;
@@ -3029,13 +3417,13 @@ CalibrationLayout GetCalibrationLayout(HWND hwnd) {
 
 std::wstring CalibrationParameterValue(int row) {
     wchar_t value[32] = {};
-    if (row == 0) swprintf(value, 32, L"%.1f%%", g_crosshairScale * 100.0f);
+    if (row == 0) swprintf(value, 32, L"%.1f", g_crosshairScale * 100.0f);
     else if (row == 1) swprintf(value, 32, L"%+d", g_offsetX);
     else if (row == 2) swprintf(value, 32, L"%+d", g_offsetY);
     else if (row == 3) swprintf(value, 32, L"%.1f°", g_crosshairRotation);
     else if (row == 4) swprintf(value, 32, L"%.1f", g_horizontalCompression);
     else if (row == 5) swprintf(value, 32, L"%.1f", g_verticalCompression);
-    else if (row == 6) swprintf(value, 32, L"%d%%", g_crosshairOpacity);
+    else if (row == 6) swprintf(value, 32, L"%d", g_crosshairOpacity);
     else swprintf(value, 32, L"%d", g_crosshairLayer);
     return value;
 }
@@ -3717,8 +4105,9 @@ static LibraryLayout GetLibraryLayout(HWND hwnd) {
     UI::ShellLayout shell = UI::GetShellLayout(hwnd);
     LibraryLayout layout;
     layout.content = integrated ? shell.content : RECT{24, 66, client.right - 24, client.bottom - 20};
-    layout.primaryTabs = {layout.content.left, layout.content.top + 48,
-        layout.content.right, layout.content.top + 88};
+    int primaryTop = integrated ? shell.header.bottom + 4 : layout.content.top + 48;
+    layout.primaryTabs = {layout.content.left, primaryTop,
+        layout.content.right, primaryTop + 40};
     if (g_currentTabIndex == 0) {
         layout.secondaryTabs = {layout.content.left, layout.primaryTabs.bottom + 8,
             layout.content.right, layout.primaryTabs.bottom + 42};
@@ -3988,51 +4377,121 @@ void ShowPresetManagerWindow(){
 }
 
 struct SettingsLayout {
+    RECT navigation = {};
+    RECT navigationTabs[3] = {};
+    RECT viewport = {};
+    RECT closeBehavior[2] = {};
+    RECT hotkeyBoxes[HOTKEY_ACTION_COUNT] = {};
+    RECT restoreHotkeys = {};
     RECT themeCards[10] = {};
     RECT colorButtons[4] = {};
     RECT chooseBackground = {};
     RECT clearBackground = {};
     RECT opacityTrack = {};
     RECT blurTrack = {};
+    int generalSectionY = 0;
+    int closeItemY = 0;
+    int shortcutSectionY = 0;
+    int themeSectionY = 0;
+    int presetThemeY = 0;
+    int customSectionY = 0;
     int colorSectionY = 0;
     int backgroundSectionY = 0;
+    int maxScroll = 0;
 };
 
-static SettingsLayout GetSettingsLayout(HWND hwnd) {
+constexpr int SETTINGS_CONTENT_HEIGHT = 1016;
+
+static SettingsLayout GetSettingsLayout(HWND hwnd, float scrollOverride = -1.0f) {
     UI::ShellLayout shell = UI::GetShellLayout(hwnd);
     SettingsLayout layout;
     int contentWidth = shell.content.right - shell.content.left;
     int gap = 10;
+    layout.navigation = {shell.content.left, shell.content.top,
+        shell.content.right, shell.content.top + 42};
+    int navigationWidth = (layout.navigation.right - layout.navigation.left) / 3;
+    for (int index = 0; index < 3; ++index) {
+        layout.navigationTabs[index] = {layout.navigation.left + index * navigationWidth,
+            layout.navigation.top, index == 2 ? layout.navigation.right
+                : layout.navigation.left + (index + 1) * navigationWidth,
+            layout.navigation.bottom};
+    }
+    layout.viewport = {shell.content.left, layout.navigation.bottom + 10,
+        shell.content.right, shell.content.bottom};
+    layout.maxScroll = std::max(0, SETTINGS_CONTENT_HEIGHT -
+        (int)(layout.viewport.bottom - layout.viewport.top));
+    float effectiveScroll = scrollOverride >= 0.0f ? scrollOverride : g_settingsScroll;
+    int base = layout.viewport.top - (int)std::round(std::max(0.0f,
+        std::min((float)layout.maxScroll, effectiveScroll)));
+
+    layout.generalSectionY = base + 12;
+    layout.closeItemY = base + 54;
+    int choiceTop = base + 82;
+    layout.closeBehavior[0] = {shell.content.left, choiceTop,
+        shell.content.right, choiceTop + 50};
+    layout.closeBehavior[1] = {shell.content.left, choiceTop + 58,
+        shell.content.right, choiceTop + 108};
+
+    layout.shortcutSectionY = base + 242;
+    for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) {
+        int top = layout.shortcutSectionY + 42 + index * 58;
+        layout.hotkeyBoxes[index] = {shell.content.left, top, shell.content.right, top + 50};
+    }
+    layout.restoreHotkeys = {shell.content.right - 166, layout.shortcutSectionY + 222,
+        shell.content.right, layout.shortcutSectionY + 258};
+
+    layout.themeSectionY = base + 548;
+    layout.presetThemeY = layout.themeSectionY + 42;
     int cardWidth = std::max(112, (contentWidth - gap * 4) / 5);
-    int cardTop = shell.content.top + 58;
+    int cardTop = layout.themeSectionY + 68;
     for (int i = 0; i < UI::PresetThemeCount(); ++i) {
         int column = i % 5, row = i / 5;
         int left = shell.content.left + column * (cardWidth + gap);
-        layout.themeCards[i] = {left, cardTop + row * 78, left + cardWidth, cardTop + row * 78 + 68};
+        layout.themeCards[i] = {left, cardTop + row * 58, left + cardWidth, cardTop + row * 58 + 50};
     }
-    layout.colorSectionY = cardTop + 174;
+    layout.customSectionY = layout.themeSectionY + 220;
+    layout.colorSectionY = layout.themeSectionY + 258;
     int colorWidth = std::max(120, (contentWidth - gap * 3) / 4);
     for (int i = 0; i < 4; ++i) {
         int left = shell.content.left + i * (colorWidth + gap);
-        layout.colorButtons[i] = {left, layout.colorSectionY + 36, left + colorWidth, layout.colorSectionY + 82};
+        layout.colorButtons[i] = {left, layout.colorSectionY + 28, left + colorWidth, layout.colorSectionY + 68};
     }
-    layout.backgroundSectionY = layout.colorSectionY + 112;
-    layout.chooseBackground = {shell.content.left, layout.backgroundSectionY + 36,
-        shell.content.left + 150, layout.backgroundSectionY + 72};
-    layout.clearBackground = {shell.content.left + 160, layout.backgroundSectionY + 36,
-        shell.content.left + 278, layout.backgroundSectionY + 72};
+    layout.backgroundSectionY = layout.themeSectionY + 362;
+    layout.chooseBackground = {shell.content.left, layout.backgroundSectionY + 28,
+        shell.content.left + 150, layout.backgroundSectionY + 64};
+    layout.clearBackground = {shell.content.left + 160, layout.backgroundSectionY + 28,
+        shell.content.left + 278, layout.backgroundSectionY + 64};
     int trackLeft = shell.content.left + 400;
     int trackRight = std::max(trackLeft + 180, (int)shell.content.right - 74);
-    layout.opacityTrack = {trackLeft, layout.backgroundSectionY + 42, trackRight, layout.backgroundSectionY + 64};
-    layout.blurTrack = {trackLeft, layout.backgroundSectionY + 88, trackRight, layout.backgroundSectionY + 110};
+    layout.opacityTrack = {trackLeft, layout.backgroundSectionY + 30, trackRight, layout.backgroundSectionY + 52};
+    layout.blurTrack = {trackLeft, layout.backgroundSectionY + 70, trackRight, layout.backgroundSectionY + 92};
     return layout;
 }
 
+static void ScrollSettingsTo(HWND hwnd, float target, bool animate) {
+    SettingsLayout layout = GetSettingsLayout(hwnd);
+    g_settingsScrollTarget = std::max(0.0f, std::min((float)layout.maxScroll, target));
+    if (!animate) {
+        g_settingsScroll = g_settingsScrollTarget;
+        KillTimer(hwnd, TIMER_SETTINGS_SCROLL);
+        InvalidateRect(hwnd, &layout.viewport, FALSE);
+        return;
+    }
+    g_settingsScrollStart = g_settingsScroll;
+    g_settingsScrollAnimationStarted = GetTickCount64();
+    SetTimer(hwnd, TIMER_SETTINGS_SCROLL, 16, nullptr);
+}
+
 static void ApplyWindowAppearance(HWND hwnd) {
-    if (g_uiEditBrush) { DeleteObject(g_uiEditBrush); g_uiEditBrush = nullptr; }
+    InvalidateSettingsRenderCache();
+    HBRUSH replacement = CreateSolidBrush(RGB(UI::SURFACE_ALT.GetR(),
+        UI::SURFACE_ALT.GetG(), UI::SURFACE_ALT.GetB()));
+    if (g_uiEditBrush) DeleteObject(g_uiEditBrush);
+    g_uiEditBrush = replacement;
     BOOL darkMode = UI::IsLightTheme() ? FALSE : TRUE;
     DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode));
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+    RefreshVisibleEditControls();
 }
 
 static bool ChooseThemeColor(HWND hwnd, int colorIndex) {
@@ -4094,25 +4553,94 @@ static void DrawSettingsButton(Graphics& graphics, const RECT& rect, const wchar
         &format, &text);
 }
 
-void DrawSettingsPanel(Graphics& graphics, HWND hwnd) {
-    RECT client = {};
-    GetClientRect(hwnd, &client);
-    UI::ShellLayout shell = UI::GetShellLayout(hwnd);
-    UI::DrawWindowBackground(graphics, client);
-    SolidBrush header(UI::ChromeColor(UI::TOPBAR));
-    graphics.FillRectangle(&header, shell.header.left, 0,
-        shell.header.right - shell.header.left, shell.header.bottom);
-    Pen headerLine(UI::BORDER, 1.0f);
-    graphics.DrawLine(&headerLine, (INT)shell.header.left, (INT)shell.header.bottom - 1,
-        (INT)shell.header.right, (INT)shell.header.bottom - 1);
-    UI::DrawSidebar(graphics, shell, g_activePanel);
-    Font title(UI::FONT, 18, FontStyleBold);
+static void DrawSettingsSubsectionLabel(Graphics& graphics, const wchar_t* title,
+    const wchar_t* detail, int x, int y) {
+    Font titleFont(UI::FONT, 9, FontStyleBold);
+    Font detailFont(UI::FONT, 7, FontStyleRegular);
+    SolidBrush titleBrush(UI::TEXT);
+    SolidBrush detailBrush(UI::TEXT_MUTED);
+    graphics.DrawString(title, -1, &titleFont, PointF((REAL)x, (REAL)y), &titleBrush);
+    if (detail && detail[0]) {
+        graphics.DrawString(detail, -1, &detailFont, PointF((REAL)x + 92, (REAL)y + 2), &detailBrush);
+    }
+}
+
+static void DrawHotkeyBox(Graphics& graphics, const RECT& rect, int action) {
+    bool capturing = g_hotkeyCapture == action;
+    bool registered = g_hotkeyRegistered[action] || capturing;
+    GraphicsPath path;
+    UI::RoundedRect(path, (REAL)rect.left, (REAL)rect.top, (REAL)(rect.right - rect.left),
+        (REAL)(rect.bottom - rect.top), 6.0f);
+    SolidBrush fill(capturing ? UI::ACCENT_SOFT : UI::SURFACE);
+    Pen border(capturing ? UI::ACCENT : registered ? UI::BORDER : UI::DANGER,
+        capturing ? 2.0f : 1.0f);
+    graphics.FillPath(&fill, &path);
+    graphics.DrawPath(&border, &path);
+
+    const wchar_t* labels[HOTKEY_ACTION_COUNT] = {L"显示 / 隐藏准星", L"上一个预设", L"下一个预设"};
+    Font labelFont(UI::FONT, 8, FontStyleRegular);
+    Font keyFont(UI::FONT, 9, FontStyleBold);
+    SolidBrush muted(UI::TEXT_MUTED);
+    SolidBrush keyBrush(capturing ? UI::ACCENT : registered ? UI::TEXT : UI::DANGER);
+    graphics.DrawString(labels[action], -1, &labelFont,
+        PointF((REAL)rect.left + 12, (REAL)rect.top + 10), &muted);
+    std::wstring value = capturing ? L"请按新的组合键..." : HotkeyBindingText(g_hotkeys[action]);
+    StringFormat right;
+    right.SetAlignment(StringAlignmentFar);
+    right.SetLineAlignment(StringAlignmentCenter);
+    right.SetTrimming(StringTrimmingEllipsisCharacter);
+    graphics.DrawString(value.c_str(), -1, &keyFont,
+        RectF((REAL)rect.left + 108, (REAL)rect.top,
+            (REAL)(rect.right - rect.left - 120), (REAL)(rect.bottom - rect.top)), &right, &keyBrush);
+}
+
+static void DrawSettingsScrollableContent(Graphics& graphics, const SettingsLayout& layout) {
+    int contentLeft = layout.viewport.left;
     SolidBrush text(UI::TEXT);
-    graphics.DrawString(UI::PanelTitle(UI::PanelId::Settings), -1, &title,
-        PointF((REAL)shell.header.left + 22, 18), &text);
-    UI::SectionLabel(graphics, L"预设主题", L"顶部、侧栏与主体使用协调的区域配色", shell.content.left,
-        shell.content.top + 8);
-    SettingsLayout layout = GetSettingsLayout(hwnd);
+
+    UI::SectionLabel(graphics, L"常规设置", L"控制主窗口与程序的基础行为",
+        contentLeft, layout.generalSectionY);
+    DrawSettingsSubsectionLabel(graphics, L"关闭主面板", L"选择点击标题栏关闭按钮后的行为",
+        contentLeft, layout.closeItemY);
+    const wchar_t* closeLabels[2] = {L"最小化到托盘", L"退出程序"};
+    const wchar_t* closeDetails[2] = {L"关闭后继续在后台运行", L"关闭后完全结束 Crosshair Studio"};
+    for (int index = 0; index < 2; ++index) {
+        RECT option = layout.closeBehavior[index];
+        bool selected = g_closeMainPanelExits == (index == 1);
+        GraphicsPath optionPath;
+        UI::RoundedRect(optionPath, (REAL)option.left, (REAL)option.top,
+            (REAL)(option.right - option.left), (REAL)(option.bottom - option.top), 6.0f);
+        SolidBrush optionFill(selected ? UI::ACCENT_SOFT : UI::SURFACE);
+        Pen optionBorder(selected ? UI::ACCENT : UI::BORDER, selected ? 1.5f : 1.0f);
+        graphics.FillPath(&optionFill, &optionPath);
+        graphics.DrawPath(&optionBorder, &optionPath);
+        Font optionTitle(UI::FONT, 9, FontStyleBold);
+        Font optionDetail(UI::FONT, 7, FontStyleRegular);
+        SolidBrush optionText(selected ? UI::ACCENT : UI::TEXT);
+        SolidBrush optionMuted(UI::TEXT_MUTED);
+        graphics.DrawString(closeLabels[index], -1, &optionTitle,
+            PointF((REAL)option.left + 38, (REAL)option.top + 7), &optionText);
+        graphics.DrawString(closeDetails[index], -1, &optionDetail,
+            PointF((REAL)option.left + 38, (REAL)option.top + 25), &optionMuted);
+        Pen radioPen(selected ? UI::ACCENT : UI::TEXT_MUTED, 1.5f);
+        graphics.DrawEllipse(&radioPen, option.left + 14, option.top + 14, 16, 16);
+        if (selected) {
+            SolidBrush radioFill(UI::ACCENT);
+            graphics.FillEllipse(&radioFill, option.left + 18, option.top + 18, 8, 8);
+        }
+    }
+
+    UI::SectionLabel(graphics, L"快捷键", L"点击输入框后按下新的组合键；Esc 取消",
+        contentLeft, layout.shortcutSectionY);
+    for (int action = 0; action < HOTKEY_ACTION_COUNT; ++action) {
+        DrawHotkeyBox(graphics, layout.hotkeyBoxes[action], action);
+    }
+    DrawSettingsButton(graphics, layout.restoreHotkeys, L"恢复默认快捷键");
+
+    UI::SectionLabel(graphics, L"主题", L"预设主题与自定义外观设置",
+        contentLeft, layout.themeSectionY);
+    DrawSettingsSubsectionLabel(graphics, L"预设主题", L"选择一套完整的区域配色",
+        contentLeft, layout.presetThemeY);
     for (int i = 0; i < UI::PresetThemeCount(); ++i) {
         RECT card = layout.themeCards[i];
         bool selected = static_cast<int>(UI::CurrentTheme()) == i;
@@ -4130,19 +4658,21 @@ void DrawSettingsPanel(Graphics& graphics, HWND hwnd) {
         for (int swatch = 0; swatch < 3; ++swatch) {
             SolidBrush color(samples[swatch]);
             graphics.FillRectangle(&color, card.left + 12 + swatch * swatchWidth,
-                card.top + 12, swatchWidth - 3, 18);
+                card.top + 8, swatchWidth - 3, 14);
         }
         Font nameFont(UI::FONT, 9, FontStyleBold);
         graphics.DrawString(UI::ThemeName(static_cast<UI::ThemeId>(i)), -1, &nameFont,
-            PointF((REAL)card.left + 12, (REAL)card.top + 40), &text);
+            PointF((REAL)card.left + 12, (REAL)card.top + 28), &text);
         if (selected) {
-            RECT check = {card.right - 30, card.top + 36, card.right - 10, card.top + 56};
+            RECT check = {card.right - 28, card.top + 26, card.right - 8, card.top + 46};
             UI::DrawIcon(graphics, UI::IconId::Check, check, UI::ACCENT, 2.0f);
         }
     }
 
-    UI::SectionLabel(graphics, L"自定义区域颜色", L"分别调整顶部、侧栏、主体和文字；选择后自动切换到自定义主题",
-        shell.content.left, layout.colorSectionY);
+    DrawSettingsSubsectionLabel(graphics, L"自定义", L"单独调整区域颜色与窗口图片背景",
+        contentLeft, layout.customSectionY);
+    DrawSettingsSubsectionLabel(graphics, L"区域颜色", L"分别调整顶部、侧栏、主体和文字；选择后自动切换到自定义主题",
+        contentLeft, layout.colorSectionY);
     const wchar_t* colorNames[4] = {L"顶部窗口", L"左侧边栏", L"中间主体", L"文字颜色"};
     Color customColors[4] = {UI::CustomTopColor(), UI::CustomSidebarColor(),
         UI::CustomBodyColor(), UI::CustomTextColor()};
@@ -4153,8 +4683,8 @@ void DrawSettingsPanel(Graphics& graphics, HWND hwnd) {
         graphics.FillEllipse(&swatch, button.left + 12, button.top + 13, 20, 20);
     }
 
-    UI::SectionLabel(graphics, L"自定义图片背景", L"图片铺满整个窗口，所有文字和控件始终绘制在背景之上",
-        shell.content.left, layout.backgroundSectionY);
+    DrawSettingsSubsectionLabel(graphics, L"图片背景", L"图片铺满整个窗口，文字和控件始终显示在背景之上",
+        contentLeft, layout.backgroundSectionY);
     DrawSettingsButton(graphics, layout.chooseBackground,
         UI::HasBackgroundImage() ? L"更换背景图片" : L"选择背景图片");
     DrawSettingsButton(graphics, layout.clearBackground, L"清除背景", UI::HasBackgroundImage());
@@ -4175,10 +4705,181 @@ void DrawSettingsPanel(Graphics& graphics, HWND hwnd) {
     swprintf(value, 32, L"%d", UI::BackgroundBlur());
     graphics.DrawString(value, -1, &small, PointF((REAL)layout.blurTrack.right + 14,
         (REAL)layout.blurTrack.top + 1), &text);
+
+}
+
+static void DrawSettingsNavigation(Graphics& graphics, const SettingsLayout& layout) {
+    SolidBrush navigationFill(UI::ChromeColor(UI::SURFACE, 238));
+    Pen navigationBorder(UI::BORDER, 1.0f);
+    graphics.FillRectangle(&navigationFill, (INT)layout.navigation.left, (INT)layout.navigation.top,
+        (INT)(layout.navigation.right - layout.navigation.left),
+        (INT)(layout.navigation.bottom - layout.navigation.top));
+    graphics.DrawLine(&navigationBorder, (INT)layout.navigation.left,
+        (INT)layout.navigation.bottom - 1, (INT)layout.navigation.right,
+        (INT)layout.navigation.bottom - 1);
+    const float navigationTargets[3] = {0.0f,
+        std::min((float)layout.maxScroll, 230.0f),
+        std::min((float)layout.maxScroll, 536.0f)};
+    int activeNavigation = 0;
+    for (int index = 1; index < 3; ++index) {
+        if (std::fabs(g_settingsScroll - navigationTargets[index]) <
+            std::fabs(g_settingsScroll - navigationTargets[activeNavigation])) activeNavigation = index;
+    }
+    const wchar_t* navigationLabels[3] = {L"常规设置", L"快捷键", L"主题"};
+    for (int index = 0; index < 3; ++index) {
+        RECT tab = layout.navigationTabs[index];
+        if (index == activeNavigation) {
+            GraphicsPath tabPath;
+            UI::RoundedRect(tabPath, (REAL)tab.left + 4, (REAL)tab.top + 4,
+                (REAL)(tab.right - tab.left - 8), (REAL)(tab.bottom - tab.top - 8), 6.0f);
+            SolidBrush tabFill(UI::ACCENT_SOFT);
+            graphics.FillPath(&tabFill, &tabPath);
+        }
+        Font tabFont(UI::FONT, 9, index == activeNavigation ? FontStyleBold : FontStyleRegular);
+        SolidBrush tabText(index == activeNavigation ? UI::ACCENT : UI::TEXT_MUTED);
+        StringFormat centered;
+        centered.SetAlignment(StringAlignmentCenter);
+        centered.SetLineAlignment(StringAlignmentCenter);
+        graphics.DrawString(navigationLabels[index], -1, &tabFont,
+            RectF((REAL)tab.left, (REAL)tab.top, (REAL)(tab.right - tab.left),
+                (REAL)(tab.bottom - tab.top)), &centered, &tabText);
+    }
+}
+
+void InvalidateSettingsRenderCache() {
+    g_settingsChromeCache.reset();
+    g_settingsContentCache.reset();
+    g_settingsCacheWidth = 0;
+    g_settingsCacheHeight = 0;
+    g_settingsCacheDirty = true;
+}
+
+static void DrawSettingsChrome(Graphics& graphics, HWND hwnd) {
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    UI::ShellLayout shell = UI::GetShellLayout(hwnd);
+    UI::DrawWindowBackground(graphics, client);
+    SolidBrush header(UI::ChromeColor(UI::TOPBAR));
+    graphics.FillRectangle(&header, shell.header.left, 0,
+        shell.header.right - shell.header.left, shell.header.bottom);
+    Pen headerLine(UI::BORDER, 1.0f);
+    graphics.DrawLine(&headerLine, (INT)shell.header.left, (INT)shell.header.bottom - 1,
+        (INT)shell.header.right, (INT)shell.header.bottom - 1);
+    UI::DrawSidebar(graphics, shell, g_activePanel);
+    Font title(UI::FONT, 18, FontStyleBold);
+    SolidBrush text(UI::TEXT);
+    graphics.DrawString(UI::PanelTitle(UI::PanelId::Settings), -1, &title,
+        PointF((REAL)shell.header.left + 22, 18), &text);
+}
+
+static bool EnsureSettingsRenderCache(HWND hwnd) {
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    SettingsLayout zeroLayout = GetSettingsLayout(hwnd, 0.0f);
+    int width = client.right - client.left;
+    int height = client.bottom - client.top;
+    int contentWidth = zeroLayout.viewport.right - zeroLayout.viewport.left;
+    if (width <= 0 || height <= 0 || contentWidth <= 0) return false;
+    if (!g_settingsCacheDirty && g_settingsChromeCache && g_settingsContentCache &&
+        g_settingsCacheWidth == width && g_settingsCacheHeight == height) return true;
+
+    auto chrome = std::make_unique<Bitmap>(width, height, PixelFormat32bppPARGB);
+    auto content = std::make_unique<Bitmap>(contentWidth, SETTINGS_CONTENT_HEIGHT,
+        PixelFormat32bppPARGB);
+    if (chrome->GetLastStatus() != Ok || content->GetLastStatus() != Ok) return false;
+
+    {
+        Graphics chromeGraphics(chrome.get());
+        chromeGraphics.SetSmoothingMode(SmoothingModeHighQuality);
+        chromeGraphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        chromeGraphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        DrawSettingsChrome(chromeGraphics, hwnd);
+        chromeGraphics.Flush(FlushIntentionSync);
+    }
+    {
+        Graphics contentGraphics(content.get());
+        contentGraphics.Clear(Color(0, 0, 0, 0));
+        contentGraphics.SetSmoothingMode(SmoothingModeHighQuality);
+        contentGraphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        contentGraphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        contentGraphics.TranslateTransform((REAL)-zeroLayout.viewport.left,
+            (REAL)-zeroLayout.viewport.top);
+        DrawSettingsScrollableContent(contentGraphics, zeroLayout);
+        contentGraphics.Flush(FlushIntentionSync);
+    }
+
+    g_settingsChromeCache = std::move(chrome);
+    g_settingsContentCache = std::move(content);
+    g_settingsCacheWidth = width;
+    g_settingsCacheHeight = height;
+    g_settingsCacheDirty = false;
+    return true;
+}
+
+void DrawSettingsPanel(Graphics& graphics, HWND hwnd) {
+    SettingsLayout layout = GetSettingsLayout(hwnd);
+    bool cached = EnsureSettingsRenderCache(hwnd);
+    if (cached) {
+        graphics.DrawImage(g_settingsChromeCache.get(), 0, 0,
+            g_settingsCacheWidth, g_settingsCacheHeight);
+    } else {
+        DrawSettingsChrome(graphics, hwnd);
+    }
+
+    GraphicsState scrollState = graphics.Save();
+    graphics.SetClip(Rect(layout.viewport.left, layout.viewport.top,
+        layout.viewport.right - layout.viewport.left,
+        layout.viewport.bottom - layout.viewport.top), CombineModeIntersect);
+    if (cached) {
+        int viewportWidth = layout.viewport.right - layout.viewport.left;
+        int viewportHeight = layout.viewport.bottom - layout.viewport.top;
+        int sourceY = (int)std::round(std::max(0.0f,
+            std::min((float)layout.maxScroll, g_settingsScroll)));
+        graphics.SetCompositingQuality(CompositingQualityHighSpeed);
+        graphics.SetInterpolationMode(InterpolationModeNearestNeighbor);
+        graphics.DrawImage(g_settingsContentCache.get(),
+            Rect(layout.viewport.left, layout.viewport.top, viewportWidth, viewportHeight),
+            0, sourceY, viewportWidth, viewportHeight, UnitPixel);
+    } else {
+        DrawSettingsScrollableContent(graphics, layout);
+    }
+    graphics.Restore(scrollState);
+    DrawSettingsNavigation(graphics, layout);
 }
 
 bool HandleSettingsMouseDown(HWND hwnd, int x, int y) {
     SettingsLayout layout = GetSettingsLayout(hwnd);
+    const float navigationTargets[3] = {0.0f,
+        std::min((float)layout.maxScroll, 230.0f),
+        std::min((float)layout.maxScroll, 536.0f)};
+    for (int index = 0; index < 3; ++index) {
+        if (!PtIn(layout.navigationTabs[index], x, y)) continue;
+        ScrollSettingsTo(hwnd, navigationTargets[index]);
+        return true;
+    }
+    if (!PtIn(layout.viewport, x, y)) return false;
+    for (int index = 0; index < 2; ++index) {
+        if (!PtIn(layout.closeBehavior[index], x, y)) continue;
+        g_closeMainPanelExits = index == 1;
+        InvalidateSettingsRenderCache();
+        SaveConfig();
+        InvalidateRect(hwnd, &layout.viewport, FALSE);
+        return true;
+    }
+    for (int action = 0; action < HOTKEY_ACTION_COUNT; ++action) {
+        if (!PtIn(layout.hotkeyBoxes[action], x, y)) continue;
+        if (g_hotkeyCapture >= 0) CancelHotkeyCapture();
+        UnregisterConfiguredHotkeys();
+        g_hotkeyCapture = action;
+        InvalidateSettingsRenderCache();
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
+    if (PtIn(layout.restoreHotkeys, x, y)) {
+        RestoreDefaultHotkeys(hwnd);
+        return true;
+    }
     for (int i = 0; i < UI::PresetThemeCount(); ++i) {
         if (!PtIn(layout.themeCards[i], x, y)) continue;
         UI::ApplyTheme(static_cast<UI::ThemeId>(i));
@@ -4216,6 +4917,7 @@ bool HandleSettingsMouseMove(HWND hwnd, int x) {
     value = std::max(0.0f, std::min(1.0f, value));
     if (g_settingsDragging == 0) UI::SetBackgroundOpacity((int)std::round(value * 100.0f));
     else UI::SetBackgroundBlur((int)std::round(value * 30.0f));
+    InvalidateSettingsRenderCache();
     InvalidateRect(hwnd, nullptr, FALSE);
     return true;
 }
@@ -4226,6 +4928,260 @@ bool HandleSettingsMouseUp(HWND hwnd) {
     if (GetCapture() == hwnd) ReleaseCapture();
     SaveConfig();
     return true;
+}
+
+static bool PickInteractionRect(const RECT& candidate, int x, int y, RECT& result) {
+    if (!PtIn(candidate, x, y)) return false;
+    result = candidate;
+    return true;
+}
+
+static RECT SliderThumbFeedbackRect(int trackX, int centerY, int trackWidth, float fill) {
+    fill = std::max(0.0f, std::min(1.0f, fill));
+    int centerX = trackX + (int)std::round(fill * trackWidth);
+    return {centerX - 11, centerY - 11, centerX + 12, centerY + 12};
+}
+
+static bool PickSliderInteraction(const RECT& track, int trackX, int centerY,
+    int trackWidth, float fill, int x, int y, RECT& result) {
+    if (!PtIn(track, x, y)) return false;
+    result = SliderThumbFeedbackRect(trackX, centerY, trackWidth, fill);
+    return true;
+}
+
+static bool FindInteractionRect(HWND hwnd, int x, int y, RECT& result) {
+    UI::ShellLayout shell = UI::GetShellLayout(hwnd);
+    if (!g_calibrationFullscreen) {
+        for (const RECT& item : shell.nav) if (PickInteractionRect(item, x, y, result)) return true;
+        if (PickInteractionRect(shell.settings, x, y, result)) return true;
+    }
+
+    if (g_activePanel == UI::PanelId::Editor) {
+        MainLayout layout = GetMainLayout(hwnd);
+        if (PickInteractionRect(layout.visibilityToggle, x, y, result) ||
+            PickInteractionRect(layout.centerDotToggle, x, y, result)) return true;
+        for (const RECT& item : layout.blend) if (PickInteractionRect(item, x, y, result)) return true;
+        const int colorSize = 24, colorGap = 10;
+        for (int index = 0; index < (int)g_colors.size(); ++index) {
+            RECT color = {layout.colorX + index * (colorSize + colorGap) - 3, layout.colorY - 3,
+                layout.colorX + index * (colorSize + colorGap) + colorSize + 3,
+                layout.colorY + colorSize + 3};
+            if (PickInteractionRect(color, x, y, result)) return true;
+        }
+        int layerX = layout.layerArea.left;
+        for (int index = 0; index < (int)g_layers.size(); ++index) {
+            RECT card = {layerX, layout.layerArea.top, layerX + 60, layout.layerArea.bottom};
+            if (card.right > layout.layerArea.right - 46) break;
+            if (PickInteractionRect(card, x, y, result)) return true;
+            layerX += 66;
+        }
+        RECT add = {layout.layerArea.right - 40, layout.layerArea.top + 20,
+            layout.layerArea.right, layout.layerArea.top + 60};
+        if (PickInteractionRect(add, x, y, result)) return true;
+        for (int row = 0; row < 8; ++row) {
+            RECT minus = {layout.minusX, layout.rowY[row] - 12, layout.minusX + 24, layout.rowY[row] + 12};
+            RECT plus = {layout.plusX, layout.rowY[row] - 12, layout.plusX + 24, layout.rowY[row] + 12};
+            RECT track = {layout.trackX, layout.rowY[row] - 12,
+                layout.trackX + layout.trackW, layout.rowY[row] + 12};
+            if (PickInteractionRect(minus, x, y, result) || PickInteractionRect(plus, x, y, result) ||
+                PickSliderInteraction(track, layout.trackX, layout.rowY[row], layout.trackW,
+                    ParameterFill(row), x, y, result)) return true;
+            if (row == 0 || row == 2 || row == 3 || row == 4 || row == 5) {
+                RECT reset = {layout.resetX - 5, layout.rowY[row] - 12,
+                    layout.resetX + 20, layout.rowY[row] + 12};
+                if (PickInteractionRect(reset, x, y, result)) return true;
+            }
+        }
+    } else if (g_activePanel == UI::PanelId::Calibration) {
+        CalibrationLayout layout = GetCalibrationLayout(hwnd);
+        const RECT common[] = {layout.fullscreenButton, layout.libraryButton, layout.presetButton,
+            layout.addLayerButton, layout.parameterToggle, layout.layerToggle, layout.addToggle,
+            layout.exitFullscreenButton, layout.parameterCloseButton, layout.layerCloseButton,
+            layout.addCloseButton};
+        for (const RECT& item : common) {
+            if (item.right > item.left && PickInteractionRect(item, x, y, result)) return true;
+        }
+        for (int row = 0; row < 8; ++row) {
+            RECT minus = {layout.minusX, layout.rowY[row] - 13, layout.minusX + 24, layout.rowY[row] + 13};
+            RECT plus = {layout.plusX, layout.rowY[row] - 13, layout.plusX + 24, layout.rowY[row] + 13};
+            RECT track = {layout.trackX, layout.rowY[row] - 13,
+                layout.trackX + layout.trackW, layout.rowY[row] + 13};
+            if (PickInteractionRect(minus, x, y, result) || PickInteractionRect(plus, x, y, result) ||
+                PickSliderInteraction(track, layout.trackX, layout.rowY[row], layout.trackW,
+                    ParameterFill(row), x, y, result)) return true;
+        }
+        for (int slot = 0; slot < layout.layerRows; ++slot) {
+            RECT row = {layout.layerPanel.left + 10, layout.layerTop + slot * 54,
+                layout.layerPanel.right - 10, layout.layerTop + slot * 54 + 46};
+            if (PickInteractionRect(row, x, y, result)) return true;
+        }
+    } else if (g_activePanel == UI::PanelId::Library) {
+        LibraryLayout layout = GetLibraryLayout(hwnd);
+        if (PickInteractionRect(layout.primaryTabs, x, y, result) ||
+            (g_currentTabIndex == 0 && PickInteractionRect(layout.secondaryTabs, x, y, result)) ||
+            (g_currentTabIndex == 1 && PickInteractionRect(layout.importButton, x, y, result))) return true;
+        int available = layout.content.right - layout.content.left;
+        int columns = std::max(2, available / 152), gap = 12;
+        int itemWidth = (available - gap * (columns - 1)) / columns, itemHeight = 112, item = 0;
+        for (int index = 0; index < (int)g_crosshairs.size(); ++index) {
+            if (!LibraryItemMatches(index)) continue;
+            int row = item / columns - g_libraryScroll, column = item % columns;
+            RECT card = {layout.content.left + column * (itemWidth + gap),
+                layout.gridTop + row * (itemHeight + gap),
+                layout.content.left + column * (itemWidth + gap) + itemWidth,
+                layout.gridTop + row * (itemHeight + gap) + itemHeight};
+            if (PickInteractionRect(card, x, y, result)) return true;
+            ++item;
+        }
+    } else if (g_activePanel == UI::PanelId::Presets) {
+        int listTop = shell.content.top + 94, listBottom = shell.content.bottom - 62;
+        if (y >= listTop && y < listBottom) {
+            int index = g_presetManagerScroll + (y - listTop) / 46;
+            if (index >= 0 && index < (int)g_presetManagerItems.size()) {
+                result = {shell.content.left, listTop + (index - g_presetManagerScroll) * 46,
+                    shell.content.right, listTop + (index - g_presetManagerScroll + 1) * 46};
+                return true;
+            }
+        }
+        int gap = 10, width = (shell.content.right - shell.content.left - gap * 3) / 4;
+        for (int index = 0; index < 4; ++index) {
+            RECT button = {shell.content.left + index * (width + gap), shell.content.bottom - 44,
+                shell.content.left + index * (width + gap) + width, shell.content.bottom};
+            if (PickInteractionRect(button, x, y, result)) return true;
+        }
+    } else if (g_activePanel == UI::PanelId::Settings) {
+        SettingsLayout layout = GetSettingsLayout(hwnd);
+        for (const RECT& item : layout.navigationTabs)
+            if (PickInteractionRect(item, x, y, result)) return true;
+        if (!PtIn(layout.viewport, x, y)) return false;
+        for (const RECT& item : layout.closeBehavior)
+            if (PickInteractionRect(item, x, y, result)) return true;
+        for (const RECT& item : layout.hotkeyBoxes) if (PickInteractionRect(item, x, y, result)) return true;
+        if (PickInteractionRect(layout.restoreHotkeys, x, y, result)) return true;
+        for (int index = 0; index < UI::PresetThemeCount(); ++index)
+            if (PickInteractionRect(layout.themeCards[index], x, y, result)) return true;
+        for (const RECT& item : layout.colorButtons) if (PickInteractionRect(item, x, y, result)) return true;
+        const RECT common[] = {layout.chooseBackground, layout.clearBackground};
+        for (const RECT& item : common) if (PickInteractionRect(item, x, y, result)) return true;
+        if (PickSliderInteraction(layout.opacityTrack, layout.opacityTrack.left,
+                layout.opacityTrack.top + 9, layout.opacityTrack.right - layout.opacityTrack.left,
+                UI::BackgroundOpacity() / 100.0f, x, y, result) ||
+            PickSliderInteraction(layout.blurTrack, layout.blurTrack.left,
+                layout.blurTrack.top + 9, layout.blurTrack.right - layout.blurTrack.left,
+                UI::BackgroundBlur() / 30.0f, x, y, result)) return true;
+    }
+    return false;
+}
+
+static bool SameRect(const RECT& left, const RECT& right) {
+    return left.left == right.left && left.top == right.top &&
+        left.right == right.right && left.bottom == right.bottom;
+}
+
+void UpdateInteractionHover(HWND hwnd, int x, int y) {
+    if (g_hasInteractionPress) return;
+    RECT target = {};
+    bool found = FindInteractionRect(hwnd, x, y, target);
+    if (found == g_hasInteractionHover && (!found || SameRect(target, g_interactionHoverRect))) return;
+    RECT old = g_interactionHoverRect;
+    bool hadOld = g_hasInteractionHover;
+    g_hasInteractionHover = found;
+    g_interactionHoverRect = target;
+    if (hadOld) InvalidateRect(hwnd, &old, FALSE);
+    if (found) InvalidateRect(hwnd, &target, FALSE);
+    TRACKMOUSEEVENT tracking = {sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+    TrackMouseEvent(&tracking);
+}
+
+void ClearInteractionHover(HWND hwnd) {
+    if (!g_hasInteractionHover) return;
+    RECT old = g_interactionHoverRect;
+    g_hasInteractionHover = false;
+    InvalidateRect(hwnd, &old, FALSE);
+}
+
+void BeginInteractionFeedback(HWND hwnd, int x, int y) {
+    RECT target = {};
+    if (!FindInteractionRect(hwnd, x, y, target)) target = {x - 14, y - 14, x + 15, y + 15};
+    g_hasInteractionPress = true;
+    g_interactionPressedRect = target;
+    g_interactionPulsePoint = {x, y};
+    InvalidateRect(hwnd, &target, FALSE);
+}
+
+void EndInteractionFeedback(HWND hwnd, int x, int y) {
+    if (!g_hasInteractionPress) return;
+    RECT pressed = g_interactionPressedRect;
+    g_hasInteractionPress = false;
+    g_interactionPulseActive = false;
+    KillTimer(hwnd, TIMER_UI_FEEDBACK);
+    InvalidateRect(hwnd, &pressed, FALSE);
+}
+
+static bool ActiveSliderFeedbackRect(RECT& result) {
+    if (!g_hwndPreview) return false;
+    int row = -1;
+    if (g_isDraggingScaleSlider) row = 0;
+    else if (g_isDraggingOffsetXSlider) row = 1;
+    else if (g_isDraggingOffsetYSlider) row = 2;
+    else if (g_isDraggingRotationSlider) row = 3;
+    else if (g_isDraggingHorizontalCompressionSlider) row = 4;
+    else if (g_isDraggingVerticalCompressionSlider) row = 5;
+    else if (g_isDraggingOpacitySlider) row = 6;
+    else if (g_isDraggingLayerSlider) row = 7;
+    if (row >= 0) {
+        MainLayout layout = GetMainLayout(g_hwndPreview);
+        result = SliderThumbFeedbackRect(layout.trackX, layout.rowY[row], layout.trackW,
+            ParameterFill(row));
+        return true;
+    }
+    if (g_calibrationDraggingRow >= 0) {
+        CalibrationLayout layout = GetCalibrationLayout(g_hwndPreview);
+        result = SliderThumbFeedbackRect(layout.trackX, layout.rowY[g_calibrationDraggingRow],
+            layout.trackW, ParameterFill(g_calibrationDraggingRow));
+        return true;
+    }
+    if (g_settingsDragging >= 0) {
+        SettingsLayout layout = GetSettingsLayout(g_hwndPreview);
+        RECT track = g_settingsDragging == 0 ? layout.opacityTrack : layout.blurTrack;
+        float fill = g_settingsDragging == 0 ? UI::BackgroundOpacity() / 100.0f
+            : UI::BackgroundBlur() / 30.0f;
+        result = SliderThumbFeedbackRect(track.left, track.top + 9,
+            track.right - track.left, fill);
+        return true;
+    }
+    return false;
+}
+
+void DrawInteractionFeedback(Graphics& graphics) {
+    if (g_hasInteractionHover) {
+        GraphicsPath path;
+        UI::RoundedRect(path, (REAL)g_interactionHoverRect.left + 1, (REAL)g_interactionHoverRect.top + 1,
+            (REAL)(g_interactionHoverRect.right - g_interactionHoverRect.left - 2),
+            (REAL)(g_interactionHoverRect.bottom - g_interactionHoverRect.top - 2), 5.0f);
+        SolidBrush hover(Color(UI::IsLightTheme() ? 20 : 28,
+            UI::ACCENT.GetR(), UI::ACCENT.GetG(), UI::ACCENT.GetB()));
+        Pen border(Color(100, UI::ACCENT.GetR(), UI::ACCENT.GetG(), UI::ACCENT.GetB()), 1.0f);
+        graphics.FillPath(&hover, &path);
+        graphics.DrawPath(&border, &path);
+    }
+    if (g_hasInteractionPress) {
+        RECT pressedRect = g_interactionPressedRect;
+        bool slider = ActiveSliderFeedbackRect(pressedRect);
+        SolidBrush pressed(Color(UI::IsLightTheme() ? 42 : 54,
+            UI::ACCENT.GetR(), UI::ACCENT.GetG(), UI::ACCENT.GetB()));
+        if (slider) {
+            graphics.FillEllipse(&pressed, RectF((REAL)pressedRect.left + 1,
+                (REAL)pressedRect.top + 1, (REAL)(pressedRect.right - pressedRect.left - 2),
+                (REAL)(pressedRect.bottom - pressedRect.top - 2)));
+            return;
+        }
+        GraphicsPath path;
+        UI::RoundedRect(path, (REAL)pressedRect.left + 2, (REAL)pressedRect.top + 2,
+            (REAL)(pressedRect.right - pressedRect.left - 4),
+            (REAL)(pressedRect.bottom - pressedRect.top - 4), 5.0f);
+        graphics.FillPath(&pressed, &path);
+    }
 }
 
 void DrawApplicationShell(Graphics& graphics, HWND hwnd) {
@@ -5222,7 +6178,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     GetLayerCardRect(i, &rcCard);
                     if (xPos >= rcCard.left && xPos <= rcCard.right && yPos >= rcCard.top && yPos <= rcCard.bottom) {
                         // 删除按钮（右上角 x）
-                        RECT rcDel = { rcCard.right - 18, rcCard.top, rcCard.right, rcCard.top + 18 };
+                        RECT rcDel = { rcCard.right - 28, rcCard.top, rcCard.right, rcCard.top + 28 };
                         if (xPos >= rcDel.left && xPos <= rcDel.right && yPos >= rcDel.top && yPos <= rcDel.bottom) {
                             g_pressLayerDelete = i;
                             RemoveLayerAt(i);
@@ -6037,6 +6993,8 @@ void WriteLayersToFile(const std::wstring& path, bool includeGlobal) {
         WritePrivateProfileString(L"Settings", L"CurrentIndex", std::to_wstring(g_currentIndex).c_str(), path.c_str());
         WritePrivateProfileString(L"Settings", L"EmbeddedPreviewWidth",
             std::to_wstring(g_embeddedPreviewWidth).c_str(), path.c_str());
+        WritePrivateProfileString(L"Settings", L"CloseMainPanelAction",
+            g_closeMainPanelExits ? L"1" : L"0", path.c_str());
         WritePrivateProfileString(L"Settings", L"Theme",
             std::to_wstring(static_cast<int>(UI::CurrentTheme())).c_str(), path.c_str());
         WritePrivateProfileString(L"Settings", L"CustomTopColor",
@@ -6053,6 +7011,16 @@ void WriteLayersToFile(const std::wstring& path, bool includeGlobal) {
             std::to_wstring(UI::BackgroundOpacity()).c_str(), path.c_str());
         WritePrivateProfileString(L"Settings", L"BackgroundBlur",
             std::to_wstring(UI::BackgroundBlur()).c_str(), path.c_str());
+        const wchar_t* modifierKeys[HOTKEY_ACTION_COUNT] = {
+            L"HotkeyToggleModifiers", L"HotkeyPreviousModifiers", L"HotkeyNextModifiers"};
+        const wchar_t* virtualKeyKeys[HOTKEY_ACTION_COUNT] = {
+            L"HotkeyToggleKey", L"HotkeyPreviousKey", L"HotkeyNextKey"};
+        for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) {
+            WritePrivateProfileStringW(L"Settings", modifierKeys[index],
+                std::to_wstring(g_hotkeys[index].modifiers).c_str(), path.c_str());
+            WritePrivateProfileStringW(L"Settings", virtualKeyKeys[index],
+                std::to_wstring(g_hotkeys[index].virtualKey).c_str(), path.c_str());
+        }
     }
     WritePrivateProfileString(L"Settings", L"BlendMode", std::to_wstring(g_blendMode).c_str(), path.c_str());
     WritePrivateProfileString(L"Settings", L"LayerCount", std::to_wstring(g_layers.size()).c_str(), path.c_str());
@@ -6190,8 +7158,24 @@ void LoadConfig() {
     g_bVisible = (visible != 0);
     g_embeddedPreviewWidth = std::max(260, std::min(2000, (int)
         GetPrivateProfileInt(L"Settings", L"EmbeddedPreviewWidth", 320, g_configPath.c_str())));
+    g_closeMainPanelExits = GetPrivateProfileInt(
+        L"Settings", L"CloseMainPanelAction", 0, g_configPath.c_str()) != 0;
     g_centerDotVisible = GetPrivateProfileInt(
         L"Settings", L"CenterDotVisible", 0, g_configPath.c_str()) != 0;
+    const wchar_t* modifierKeys[HOTKEY_ACTION_COUNT] = {
+        L"HotkeyToggleModifiers", L"HotkeyPreviousModifiers", L"HotkeyNextModifiers"};
+    const wchar_t* virtualKeyKeys[HOTKEY_ACTION_COUNT] = {
+        L"HotkeyToggleKey", L"HotkeyPreviousKey", L"HotkeyNextKey"};
+    for (int index = 0; index < HOTKEY_ACTION_COUNT; ++index) {
+        int modifiers = GetPrivateProfileIntW(L"Settings", modifierKeys[index],
+            (int)g_hotkeys[index].modifiers, g_configPath.c_str());
+        int virtualKey = GetPrivateProfileIntW(L"Settings", virtualKeyKeys[index],
+            (int)g_hotkeys[index].virtualKey, g_configPath.c_str());
+        modifiers &= MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
+        if (modifiers != 0 && virtualKey > 0 && virtualKey < 256) {
+            g_hotkeys[index] = {(UINT)modifiers, (UINT)virtualKey};
+        }
+    }
     Color customTop = ReadThemeColor(L"CustomTopColor", UI::CustomTopColor(), g_configPath);
     Color customSidebar = ReadThemeColor(L"CustomSidebarColor", UI::CustomSidebarColor(), g_configPath);
     Color customBody = ReadThemeColor(L"CustomBodyColor", UI::CustomBodyColor(), g_configPath);
@@ -6484,9 +7468,9 @@ void DrawLayerBar(Graphics& graphics) {
         graphics.DrawString(L.visible ? L"ON" : L"OFF", -1, &eyeF,
             PointF((float)(rc.left + 5), (float)(rc.top + 4)), &eyeB);
 
-        Font delF(L"Microsoft YaHei UI", 11, FontStyleBold);
-        SolidBrush delB(g_pressLayerDelete == i ? UI::DANGER : UI::TEXT_MUTED);
-        graphics.DrawString(L"x", -1, &delF, PointF((float)(rc.right - 16), (float)(rc.top + 3)), &delB);
+        RECT deleteRect = {rc.right - 28, rc.top, rc.right, rc.top + 28};
+        UI::DrawIcon(graphics, UI::IconId::Delete, deleteRect,
+            g_pressLayerDelete == i ? UI::DANGER : UI::TEXT_MUTED, 1.7f);
     }
 
     // 添加按钮

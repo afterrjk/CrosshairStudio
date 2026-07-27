@@ -26,7 +26,7 @@ add_custom_command(
 add_custom_target(app_icon ALL DEPENDS ${GENERATED_APP_ICON})
 
 # 主程序逻辑与 UI 外壳分离，便于继续扩展面板和主题。
-add_executable(crosshair WIN32 crosshair.cpp ui_shell.cpp image_analysis.cpp preset_store.cpp crosshair.rc)
+add_executable(crosshair WIN32 crosshair.cpp ui_shell.cpp tray_menu.cpp image_analysis.cpp preset_store.cpp crosshair.rc)
 add_dependencies(crosshair app_icon)
 set_source_files_properties(crosshair.rc PROPERTIES OBJECT_DEPENDS ${GENERATED_APP_ICON})
 
