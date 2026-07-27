@@ -380,6 +380,13 @@ void DrawIcon(Graphics& graphics, IconId icon, const RECT& rect, const Color& co
             graphics.DrawLine(&pen, x + 6, y + 6, x + w - 6, y + h - 6);
             graphics.DrawLine(&pen, x + w - 6, y + 6, x + 6, y + h - 6);
             break;
+        case IconId::Palette:
+            graphics.DrawArc(&pen, x + 2, y + 2, w - 4, h - 4, 25, 290);
+            graphics.DrawLine(&pen, x + 7, y + h - 5, x + 12, y + h - 5);
+            graphics.DrawEllipse(&pen, RectF(x + 7, y + 8, 1.8f, 1.8f));
+            graphics.DrawEllipse(&pen, RectF(x + 12, y + 5.5f, 1.8f, 1.8f));
+            graphics.DrawEllipse(&pen, RectF(x + 17, y + 9, 1.8f, 1.8f));
+            break;
     }
 }
 

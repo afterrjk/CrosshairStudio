@@ -31,6 +31,7 @@
 #include "tray_menu.h"
 #include "image_analysis.h"
 #include "preset_store.h"
+#include "color_palette.h"
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -371,6 +372,7 @@ struct CrosshairLayer {
     bool custom = false;        // 是否自定义图（不应用颜色）
     bool tintable = true;       // 是否可保留透明形态并替换主体颜色
     int colorIndex = 0;         // 该层应用的颜色索引
+    Color tintColor = Color(255, 255, 0, 0); // 实际 RGB；支持每层独立的任意颜色
     float scale = 1.0f;         // 0.5~2.0
     int offsetX = 0;            // -500~500
     int offsetY = 0;            // -500~500
@@ -543,23 +545,12 @@ const int IDC_EDIT_VERTICAL_COMPRESSION = 2009;
 // 当前在资源库中"选中"的准心（供"+"按钮再添加一层）
 int g_selectedLibraryIndex = 0;
 
-// 颜色自定义
-struct CrosshairColor {
-    std::wstring name;
-    Color color;
-};
-
-std::vector<CrosshairColor> g_colors = {
-    {L"红色", Color(255, 255, 0, 0)},
-    {L"蓝色", Color(255, 0, 150, 255)},
-    {L"绿色", Color(255, 0, 255, 0)},
-    {L"黄色", Color(255, 255, 255, 0)},
-    {L"紫色", Color(255, 200, 0, 255)},
-    {L"青色", Color(255, 0, 255, 255)},
-    {L"橙色", Color(255, 255, 165, 0)},
-    {L"粉色", Color(255, 255, 105, 180)}
-};
+const auto& g_colors = CrosshairPalette::Presets();
 int g_currentColorIndex = 0;  // 默认选中红色
+Color g_currentCrosshairColor(255, 255, 0, 0);
+constexpr int COLOR_SWATCH_SIZE = 24;
+constexpr int COLOR_SWATCH_GAP = 8;
+constexpr int COLOR_PICKER_WIDTH = 42;
 
 // 预览窗口相关
 HWND g_hwndPreview = nullptr;
@@ -781,6 +772,8 @@ void ClearInteractionHover(HWND hwnd);
 void DrawInteractionFeedback(Graphics& graphics);
 void InvalidatePixelPreviews();
 void ApplyColorToCrosshair();
+bool ChooseCurrentCrosshairColor(HWND owner);
+void SelectCurrentCrosshairColor(int index, const Color& color);
 void DrawColoredImage(Graphics& graphics, Image* img, int x, int y, int width, int height, const Color& tintColor, float opacity = 1.0f);
 void DrawColoredImageRegion(Graphics& graphics, Image* img, const RectF& destination,
     const RectF& source, const Color& tintColor, float opacity = 1.0f);
@@ -1306,9 +1299,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // 选择颜色
                 int colorIndex = wmId - IDM_COLOR_BASE;
                 if (colorIndex >= 0 && colorIndex < g_colors.size()) {
-                    g_currentColorIndex = colorIndex;
-                    ApplyColorToCrosshair();
-                    SaveConfig();  // 保存配置
+                    SelectCurrentCrosshairColor(colorIndex, g_colors[colorIndex].color);
                 }
             }
             return 0;
@@ -2286,7 +2277,7 @@ void RenderCrosshairSnapshot(const std::vector<CrosshairLayer>& layers, int blen
                 g.DrawImage(drawImage, destination, source, UnitPixel, &attr);
             } else {
                 DrawColoredImageRegion(g, drawImage, destination, source,
-                    g_colors[L.colorIndex].color, (float)L.opacity / 100.0f);
+                    L.tintColor, (float)L.opacity / 100.0f);
             }
             g.ResetTransform();
         }
@@ -2362,6 +2353,7 @@ struct MainLayout {
     RECT centerDotToggle;
     RECT blend[2];
     RECT layerArea;
+    RECT colorPicker;
     int colorX = 0;
     int colorY = 0;
     int rowY[8] = {};
@@ -2403,8 +2395,11 @@ MainLayout GetMainLayout(HWND hwnd) {
     layout.blend[1] = { layout.blend[0].right + 10, layout.blend[0].top,
         shell.content.left + leftW, layout.blend[0].bottom };
 
-    layout.colorX = rightX + 174;
+    layout.colorX = rightX + 100;
     layout.colorY = shell.content.top + 8;
+    int pickerLeft = layout.colorX + (int)g_colors.size() * (COLOR_SWATCH_SIZE + COLOR_SWATCH_GAP) + 4;
+    layout.colorPicker = {pickerLeft, layout.colorY - 3, pickerLeft + COLOR_PICKER_WIDTH,
+        layout.colorY + COLOR_SWATCH_SIZE + 3};
     layout.labelX = rightX + 14;
     layout.parameterPanel = { rightX, shell.content.top + 52, rightEdge, shell.content.top + 376 };
     for (int i = 0; i < 8; ++i) layout.rowY[i] = shell.content.top + 73 + i * 39;
@@ -2692,7 +2687,7 @@ void DrawModernMain(Graphics& graphics, HWND hwnd) {
             Image* previewImage=GetPreviewImage(layer.path,layer.img);if(!previewImage){layerX+=66;continue;}
             int iw=previewImage->GetWidth(), ih=previewImage->GetHeight(); float s=std::min(38.0f/iw, 34.0f/ih);
             int dw=std::max(1,(int)(iw*s)), dh=std::max(1,(int)(ih*s)); int dx=card.left+(60-dw)/2, dy=card.top+20+(34-dh)/2;
-            if (!layer.tintable) graphics.DrawImage(previewImage,dx,dy,dw,dh); else DrawColoredImage(graphics,previewImage,dx,dy,dw,dh,g_colors[layer.colorIndex].color);
+            if (!layer.tintable) graphics.DrawImage(previewImage,dx,dy,dw,dh); else DrawColoredImage(graphics,previewImage,dx,dy,dw,dh,layer.tintColor);
         }
         Font small(UI::FONT, 7, FontStyleBold); SolidBrush state(layer.visible?UI::ACCENT:UI::TEXT_MUTED);
         graphics.DrawString(layer.visible?L"ON":L"OFF",-1,&small,PointF((float)(card.left+5),(float)(card.top+3)),&state);
@@ -2709,13 +2704,28 @@ void DrawModernMain(Graphics& graphics, HWND hwnd) {
 
     int rightX = layout.parameterPanel.left;
     UI::SectionLabel(graphics, L"颜色", nullptr, rightX, layout.content.top + 10);
-    const int colorSize=24, colorGap=10;
     for (int i=0;i<(int)g_colors.size();++i) {
-        int x=layout.colorX+i*(colorSize+colorGap); SolidBrush cb(g_colors[i].color);
-        graphics.FillEllipse(&cb,x,layout.colorY,colorSize,colorSize);
+        int x=layout.colorX+i*(COLOR_SWATCH_SIZE+COLOR_SWATCH_GAP); SolidBrush cb(g_colors[i].color);
+        graphics.FillEllipse(&cb,x,layout.colorY,COLOR_SWATCH_SIZE,COLOR_SWATCH_SIZE);
         Pen cp(i==g_currentColorIndex?UI::ACCENT:UI::BORDER,i==g_currentColorIndex?2.0f:1.0f);
-        graphics.DrawEllipse(&cp,x-1,layout.colorY-1,colorSize+2,colorSize+2);
+        graphics.DrawEllipse(&cp,x-1,layout.colorY-1,COLOR_SWATCH_SIZE+2,COLOR_SWATCH_SIZE+2);
     }
+    GraphicsPath pickerPath;
+    UI::RoundedRect(pickerPath, (float)layout.colorPicker.left, (float)layout.colorPicker.top,
+        (float)(layout.colorPicker.right - layout.colorPicker.left),
+        (float)(layout.colorPicker.bottom - layout.colorPicker.top), 5.0f);
+    SolidBrush pickerFill(UI::SURFACE_ALT);
+    Pen pickerBorder(g_currentColorIndex < 0 ? UI::ACCENT : UI::BORDER,
+        g_currentColorIndex < 0 ? 1.5f : 1.0f);
+    graphics.FillPath(&pickerFill, &pickerPath);
+    graphics.DrawPath(&pickerBorder, &pickerPath);
+    RECT paletteIcon = {layout.colorPicker.left + 3, layout.colorPicker.top + 2,
+        layout.colorPicker.left + 27, layout.colorPicker.bottom - 2};
+    UI::DrawIcon(graphics, UI::IconId::Palette, paletteIcon, UI::TEXT, 1.45f);
+    SolidBrush currentColor(g_currentCrosshairColor);
+    Pen currentColorBorder(UI::BORDER, 1.0f);
+    graphics.FillEllipse(&currentColor, layout.colorPicker.right - 15, layout.colorPicker.top + 9, 8, 8);
+    graphics.DrawEllipse(&currentColorBorder, layout.colorPicker.right - 15, layout.colorPicker.top + 9, 8, 8);
     UI::SectionLabel(graphics, L"参数", nullptr, rightX, layout.content.top + 29);
     DrawFastParameterPanel(graphics, layout);
 }
@@ -3046,11 +3056,15 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 return 0;
             }
 
-            const int colorSize=24, colorGap=10;
-            for(int i=0;i<(int)g_colors.size();++i){ RECT color={layout.colorX+i*(colorSize+colorGap)-3,layout.colorY-3,
-                    layout.colorX+i*(colorSize+colorGap)+colorSize+3,layout.colorY+colorSize+3};
-                if(PtIn(color,x,y)){ if(g_selectedLayer>=0&&g_selectedLayer<(int)g_layers.size()&&g_layers[g_selectedLayer].tintable){g_currentColorIndex=i;ApplyColorToCrosshair();SaveConfig();}
+            for(int i=0;i<(int)g_colors.size();++i){ RECT color={layout.colorX+i*(COLOR_SWATCH_SIZE+COLOR_SWATCH_GAP)-3,layout.colorY-3,
+                    layout.colorX+i*(COLOR_SWATCH_SIZE+COLOR_SWATCH_GAP)+COLOR_SWATCH_SIZE+3,layout.colorY+COLOR_SWATCH_SIZE+3};
+                if(PtIn(color,x,y)){ if(g_selectedLayer>=0&&g_selectedLayer<(int)g_layers.size()&&g_layers[g_selectedLayer].tintable){SelectCurrentCrosshairColor(i, g_colors[i].color);}
                     InvalidateRect(hwnd,nullptr,FALSE);return 0;}}
+            if (PtIn(layout.colorPicker, x, y)) {
+                ChooseCurrentCrosshairColor(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
 
             for(int i=0;i<2;++i) if(PtIn(layout.blend[i],x,y)){g_blendMode=i;SyncGlobalsFromSelectedLayer();UpdateEditControls();
                 RequestInteractiveRender(true);SaveConfig();InvalidateRect(hwnd,nullptr,FALSE);return 0;}
@@ -4285,7 +4299,7 @@ void PaintLibraryWindow(Graphics& graphics, HWND hwnd) {
             int dw = std::max(1, (int)(iw * scale)), dh = std::max(1, (int)(ih * scale));
             int dx = card.left + (itemWidth - dw) / 2, dy = card.top + 10 + (62 - dh) / 2;
             if (g_crosshairs[i].tintable) DrawColoredImage(graphics, image, dx, dy, dw, dh,
-                g_colors[g_currentColorIndex].color);
+                g_currentCrosshairColor);
             else graphics.DrawImage(image, dx, dy, dw, dh);
         }
         std::wstring name = g_crosshairs[i].name;
@@ -4961,13 +4975,13 @@ static bool FindInteractionRect(HWND hwnd, int x, int y, RECT& result) {
         if (PickInteractionRect(layout.visibilityToggle, x, y, result) ||
             PickInteractionRect(layout.centerDotToggle, x, y, result)) return true;
         for (const RECT& item : layout.blend) if (PickInteractionRect(item, x, y, result)) return true;
-        const int colorSize = 24, colorGap = 10;
         for (int index = 0; index < (int)g_colors.size(); ++index) {
-            RECT color = {layout.colorX + index * (colorSize + colorGap) - 3, layout.colorY - 3,
-                layout.colorX + index * (colorSize + colorGap) + colorSize + 3,
-                layout.colorY + colorSize + 3};
+            RECT color = {layout.colorX + index * (COLOR_SWATCH_SIZE + COLOR_SWATCH_GAP) - 3, layout.colorY - 3,
+                layout.colorX + index * (COLOR_SWATCH_SIZE + COLOR_SWATCH_GAP) + COLOR_SWATCH_SIZE + 3,
+                layout.colorY + COLOR_SWATCH_SIZE + 3};
             if (PickInteractionRect(color, x, y, result)) return true;
         }
+        if (PickInteractionRect(layout.colorPicker, x, y, result)) return true;
         int layerX = layout.layerArea.left;
         for (int index = 0; index < (int)g_layers.size(); ++index) {
             RECT card = {layerX, layout.layerArea.top, layerX + 60, layout.layerArea.bottom};
@@ -5591,7 +5605,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     } else {
                     // 使用带颜色的绘制方法
                     DrawColoredImage(graphics, img, imgX, imgY, drawW, drawH, 
-                        g_colors[g_currentColorIndex].color);
+                        g_currentCrosshairColor);
                     }
                 }
                 
@@ -5997,14 +6011,10 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     
                     // 选中这个颜色
-                    g_currentColorIndex = i;
-                    // 保存配置
-                    SaveConfig();
+                    SelectCurrentCrosshairColor((int)i, g_colors[i].color);
                     // 立即刷新预览窗口显示新颜色
                     InvalidateRect(hwnd, nullptr, TRUE);
                     UpdateWindow(hwnd);
-                    // 应用颜色到准心
-                    ApplyColorToCrosshair();
                     return 0;
                 }
             }
@@ -6656,6 +6666,24 @@ void ApplyColorToCrosshair() {
     }
 }
 
+void SelectCurrentCrosshairColor(int index, const Color& color) {
+    if (g_selectedLayer < 0 || g_selectedLayer >= (int)g_layers.size() ||
+        !g_layers[g_selectedLayer].tintable) return;
+    g_currentColorIndex = CrosshairPalette::IsPresetIndex(index) ? index : -1;
+    g_currentCrosshairColor = Color(255, color.GetR(), color.GetG(), color.GetB());
+    ApplyColorToCrosshair();
+    SaveConfig();
+}
+
+bool ChooseCurrentCrosshairColor(HWND owner) {
+    if (g_selectedLayer < 0 || g_selectedLayer >= (int)g_layers.size() ||
+        !g_layers[g_selectedLayer].tintable) return false;
+    Color selected;
+    if (!CrosshairPalette::Choose(owner, g_currentCrosshairColor, selected)) return false;
+    SelectCurrentCrosshairColor(CrosshairPalette::FindPreset(selected), selected);
+    return true;
+}
+
 // 缓动函数 - EaseInOutCubic（三次方缓动）
 // 提供平滑的加速和减速效果
 float EaseInOutCubic(float t) {
@@ -6748,6 +6776,11 @@ void SyncGlobalsFromSelectedLayer() {
     g_crosshairOpacity = L.opacity;
     g_crosshairLayer = L.layer;
     g_currentColorIndex = L.colorIndex;
+    g_currentCrosshairColor = L.tintColor;
+    if (!CrosshairPalette::IsPresetIndex(g_currentColorIndex) ||
+        CrosshairPalette::FindPreset(g_currentCrosshairColor) != g_currentColorIndex) {
+        g_currentColorIndex = CrosshairPalette::FindPreset(g_currentCrosshairColor);
+    }
 }
 
 // 把全局量（来自 UI）写回选中图层
@@ -6763,6 +6796,7 @@ void SyncSelectedLayerFromGlobals() {
     L.opacity = g_crosshairOpacity;
     L.layer = g_crosshairLayer;
     L.colorIndex = g_currentColorIndex;
+    L.tintColor = g_currentCrosshairColor;
 }
 
 // 按重叠模式计算绘制顺序（自然融合=列表顺序；层级覆盖=按 layer 升序）
@@ -6791,6 +6825,7 @@ void AddLayerFromResource(int resIndex) {
     }
     PrimeImageRenderCaches(L.path, L.img);
     L.colorIndex = g_currentColorIndex;
+    L.tintColor = g_currentCrosshairColor;
     int maxLayer = 0;
     for (auto& x : g_layers) if (x.layer > maxLayer) maxLayer = x.layer;
     L.layer = maxLayer + 1;  // 新层默认在最上
@@ -6965,23 +7000,19 @@ void DrawStepButton(Graphics& graphics, int id, const wchar_t* sign) {
 // 保存配置到INI文件
 // 把当前图层与全局设置写入指定 INI 文件（includeGlobal=含可见/颜色/当前索引）
 static std::wstring ThemeColorValue(const Color& color) {
-    unsigned int value = ((unsigned int)color.GetR() << 16) |
-        ((unsigned int)color.GetG() << 8) | (unsigned int)color.GetB();
-    return std::to_wstring(value);
+    return CrosshairPalette::Serialize(color);
+}
+
+static Color ReadProfileColor(const wchar_t* section, const wchar_t* key,
+    const Color& fallback, const std::wstring& path) {
+    const std::wstring fallbackText = CrosshairPalette::Serialize(fallback);
+    wchar_t value[32] = {};
+    GetPrivateProfileStringW(section, key, fallbackText.c_str(), value, _countof(value), path.c_str());
+    return CrosshairPalette::Deserialize(value, fallback);
 }
 
 static Color ReadThemeColor(const wchar_t* key, const Color& fallback, const std::wstring& path) {
-    unsigned int fallbackValue = ((unsigned int)fallback.GetR() << 16) |
-        ((unsigned int)fallback.GetG() << 8) | (unsigned int)fallback.GetB();
-    wchar_t fallbackText[32] = {};
-    swprintf(fallbackText, 32, L"%u", fallbackValue);
-    wchar_t value[32] = {};
-    GetPrivateProfileStringW(L"Settings", key, fallbackText, value, _countof(value), path.c_str());
-    wchar_t* end = nullptr;
-    unsigned long parsed = wcstoul(value, &end, 10);
-    if (end == value || parsed > 0xFFFFFFUL) parsed = fallbackValue;
-    return Color(255, (BYTE)((parsed >> 16) & 0xFF), (BYTE)((parsed >> 8) & 0xFF),
-        (BYTE)(parsed & 0xFF));
+    return ReadProfileColor(L"Settings", key, fallback, path);
 }
 
 void WriteLayersToFile(const std::wstring& path, bool includeGlobal) {
@@ -6990,6 +7021,8 @@ void WriteLayersToFile(const std::wstring& path, bool includeGlobal) {
         WritePrivateProfileString(L"Settings", L"Visible", g_bVisible ? L"1" : L"0", path.c_str());
         WritePrivateProfileString(L"Settings", L"CenterDotVisible", g_centerDotVisible ? L"1" : L"0", path.c_str());
         WritePrivateProfileString(L"Settings", L"ColorIndex", std::to_wstring(g_currentColorIndex).c_str(), path.c_str());
+        WritePrivateProfileString(L"Settings", L"ColorValue",
+            CrosshairPalette::Serialize(g_currentCrosshairColor).c_str(), path.c_str());
         WritePrivateProfileString(L"Settings", L"CurrentIndex", std::to_wstring(g_currentIndex).c_str(), path.c_str());
         WritePrivateProfileString(L"Settings", L"EmbeddedPreviewWidth",
             std::to_wstring(g_embeddedPreviewWidth).c_str(), path.c_str());
@@ -7047,6 +7080,8 @@ void WriteLayersToFile(const std::wstring& path, bool includeGlobal) {
         WritePrivateProfileString(sec.c_str(), L"Layer", std::to_wstring(L.layer).c_str(), path.c_str());
         WritePrivateProfileString(sec.c_str(), L"Visible", L.visible ? L"1" : L"0", path.c_str());
         WritePrivateProfileString(sec.c_str(), L"ColorIndex", std::to_wstring(L.colorIndex).c_str(), path.c_str());
+        WritePrivateProfileString(sec.c_str(), L"ColorValue",
+            CrosshairPalette::Serialize(L.tintColor).c_str(), path.c_str());
         WritePrivateProfileString(sec.c_str(), L"Custom", L.custom ? L"1" : L"0", path.c_str());
         WritePrivateProfileString(sec.c_str(), L"Tintable", L.tintable ? L"1" : L"0", path.c_str());
     }
@@ -7091,7 +7126,11 @@ bool ReadLayersFromFile(const std::wstring& path, bool applyGlobal) {
         g_centerDotVisible = GetPrivateProfileInt(
             L"Settings", L"CenterDotVisible", 0, path.c_str()) != 0;
         int colorIndex = GetPrivateProfileInt(L"Settings", L"ColorIndex", 0, path.c_str());
-        if (colorIndex >= 0 && colorIndex < (int)g_colors.size()) g_currentColorIndex = colorIndex;
+        g_currentColorIndex = CrosshairPalette::IsPresetIndex(colorIndex) ? colorIndex : -1;
+        Color fallback = CrosshairPalette::ColorForIndex(colorIndex, g_currentCrosshairColor);
+        g_currentCrosshairColor = ReadProfileColor(L"Settings", L"ColorValue", fallback, path);
+        if (CrosshairPalette::FindPreset(g_currentCrosshairColor) != g_currentColorIndex)
+            g_currentColorIndex = CrosshairPalette::FindPreset(g_currentCrosshairColor);
         g_currentIndex = GetPrivateProfileInt(L"Settings", L"CurrentIndex", 0, path.c_str());
     }
     g_blendMode = GetPrivateProfileInt(L"Settings", L"BlendMode", BLEND_NATURAL, path.c_str());
@@ -7120,6 +7159,11 @@ bool ReadLayersFromFile(const std::wstring& path, bool applyGlobal) {
         L.layer = GetPrivateProfileInt(sec.c_str(), L"Layer", i + 1, path.c_str());
         L.visible = GetPrivateProfileInt(sec.c_str(), L"Visible", 1, path.c_str()) != 0;
         L.colorIndex = GetPrivateProfileInt(sec.c_str(), L"ColorIndex", 0, path.c_str());
+        L.colorIndex = CrosshairPalette::IsPresetIndex(L.colorIndex) ? L.colorIndex : -1;
+        L.tintColor = ReadProfileColor(sec.c_str(), L"ColorValue",
+            CrosshairPalette::ColorForIndex(L.colorIndex, g_currentCrosshairColor), path);
+        if (CrosshairPalette::FindPreset(L.tintColor) != L.colorIndex)
+            L.colorIndex = CrosshairPalette::FindPreset(L.tintColor);
         L.custom = GetPrivateProfileInt(sec.c_str(), L"Custom", 0, path.c_str()) != 0;
         L.path = ResolveLayerResourcePath(L.path, L.custom);
         const CrosshairInfo* resourceInfo = FindResourceInfo(L.path, L.custom);
@@ -7195,7 +7239,11 @@ void LoadConfig() {
     UI::ClearBackgroundImage();
     if (backgroundPath[0] && fs::exists(backgroundPath)) UI::LoadBackgroundImage(backgroundPath);
     int colorIndex = GetPrivateProfileInt(L"Settings", L"ColorIndex", 0, g_configPath.c_str());
-    if (colorIndex >= 0 && colorIndex < (int)g_colors.size()) g_currentColorIndex = colorIndex;
+    g_currentColorIndex = CrosshairPalette::IsPresetIndex(colorIndex) ? colorIndex : -1;
+    g_currentCrosshairColor = ReadProfileColor(L"Settings", L"ColorValue",
+        CrosshairPalette::ColorForIndex(colorIndex, g_currentCrosshairColor), g_configPath);
+    if (CrosshairPalette::FindPreset(g_currentCrosshairColor) != g_currentColorIndex)
+        g_currentColorIndex = CrosshairPalette::FindPreset(g_currentCrosshairColor);
     g_currentIndex = GetPrivateProfileInt(L"Settings", L"CurrentIndex", 0, g_configPath.c_str());
 
     // 读取图层段
@@ -7220,6 +7268,7 @@ void LoadConfig() {
             L.verticalCompression = std::max(COMPRESSION_MIN, std::min(COMPRESSION_MAX,
                 ReadProfileFloat(L"Settings", L"VerticalCompression", 0.0f, g_configPath)));
             L.colorIndex = g_currentColorIndex;
+            L.tintColor = g_currentCrosshairColor;
             L.layer = 1;
             g_layers.push_back(L);
         }
@@ -7388,7 +7437,7 @@ void DrawLivePreview(Graphics& graphics) {
             graphics.DrawImage(layer.img, destination, source, UnitPixel, &attributes);
         } else {
             DrawColoredImage(graphics, layer.img, -dw / 2, -dh / 2, dw, dh,
-                g_colors[layer.colorIndex].color, opacity);
+                layer.tintColor, opacity);
         }
         graphics.ResetTransform();
     }
@@ -7451,7 +7500,7 @@ void DrawLayerBar(Graphics& graphics) {
             int dx = rc.left + (LAYER_CARD_W - dw) / 2;
             int dy = rc.top + 8 + (maxh - dh) / 2;
             if (!L.tintable) graphics.DrawImage(L.img, dx, dy, dw, dh);
-            else DrawColoredImage(graphics, L.img, dx, dy, dw, dh, g_colors[L.colorIndex].color);
+            else DrawColoredImage(graphics, L.img, dx, dy, dw, dh, L.tintColor);
         }
 
         Font nameF(L"Microsoft YaHei UI", 8, FontStyleBold);

@@ -50,6 +50,7 @@ enum class IconId {
     Rename,
     Check,
     Close,
+    Palette,
 };
 
 extern const wchar_t* FONT;
