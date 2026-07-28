@@ -1,5 +1,5 @@
-// crosshair.cpp - 屏幕准心软件
-// 使用 Windows API + GDI+ 开发
+// Crosshair Studio application host.
+// Win32 owns the windows and input loop; GDI+ supplies bitmap composition.
 
 #define UNICODE
 #define _UNICODE
@@ -14,7 +14,6 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <commdlg.h>
-#include <shlobj.h>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -26,6 +25,7 @@
 #include <thread>
 #include <mutex>
 #include <memory>
+#include <mmsystem.h>
 
 #include "ui_shell.h"
 #include "tray_menu.h"
@@ -38,14 +38,15 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "winmm.lib")
 
-// 图标资源ID（与crosshair.rc中的定义一致）
+// Native resource contract shared with crosshair.rc.
 #define IDI_MAINICON 1
 
 using namespace Gdiplus;
 namespace fs = std::filesystem;
 
-// 全局变量
+// ---- Process lifetime and top-level windows -----------------------------
 HINSTANCE g_hInst = nullptr;
 HANDLE g_instanceMutex = nullptr;
 HICON g_hAppIcon = nullptr;
@@ -54,7 +55,7 @@ HWND g_hwndCrosshair = nullptr;
 HWND g_hwndCenterDot = nullptr;
 NOTIFYICONDATA g_nid = {0};
 Image* g_pCurrentImage = nullptr;
-bool g_bVisible = true;  // 默认显示准心
+bool g_bVisible = true;
 bool g_centerDotVisible = false;
 bool g_singleLayerSurfaceValid = false;
 int g_surfaceOffsetX = 0;
@@ -67,6 +68,10 @@ float g_settingsScroll = 0.0f;
 float g_settingsScrollTarget = 0.0f;
 float g_settingsScrollStart = 0.0f;
 ULONGLONG g_settingsScrollAnimationStarted = 0;
+float g_settingsScrollVelocity = 0.0f;
+ULONGLONG g_settingsScrollLastTick = 0;
+bool g_settingsScrollInertia = false;
+bool g_settingsTimerResolutionActive = false;
 std::unique_ptr<Bitmap> g_settingsChromeCache;
 std::unique_ptr<Bitmap> g_settingsContentCache;
 int g_settingsCacheWidth = 0;
@@ -77,13 +82,10 @@ RECT g_mainWindowedRect = {};
 DWORD g_mainWindowedStyle = 0;
 HBRUSH g_uiEditBrush = nullptr;
 
-// 配置文件路径
+// Storage locations are resolved once during startup and reused everywhere.
 std::wstring g_configPath;
-// Resource目录路径
 std::wstring g_resourceDir;
-// 预设目录路径
 std::wstring g_presetsDir;
-// 当前选中的预设名（用于重命名/删除）
 std::wstring g_currentPresetName;
 
 struct HotkeyBinding {
@@ -98,6 +100,32 @@ enum HotkeyAction {
     HOTKEY_ACTION_COUNT = 3,
 };
 
+struct SettingsLayout {
+    RECT navigation = {};
+    RECT navigationTabs[3] = {};
+    RECT viewport = {};
+    RECT closeBehavior[2] = {};
+    RECT hotkeyBoxes[HOTKEY_ACTION_COUNT] = {};
+    RECT restoreHotkeys = {};
+    RECT themeCards[10] = {};
+    RECT colorButtons[4] = {};
+    RECT chooseBackground = {};
+    RECT clearBackground = {};
+    RECT opacityTrack = {};
+    RECT blurTrack = {};
+    int generalSectionY = 0;
+    int closeItemY = 0;
+    int shortcutSectionY = 0;
+    int themeSectionY = 0;
+    int presetThemeY = 0;
+    int customSectionY = 0;
+    int colorSectionY = 0;
+    int backgroundSectionY = 0;
+    int maxScroll = 0;
+};
+
+constexpr int SETTINGS_CONTENT_HEIGHT = 1016;
+
 const HotkeyBinding g_defaultHotkeys[HOTKEY_ACTION_COUNT] = {
     {MOD_CONTROL | MOD_SHIFT, 'C'},
     {MOD_CONTROL | MOD_SHIFT, VK_F11},
@@ -111,7 +139,7 @@ HotkeyBinding g_hotkeys[HOTKEY_ACTION_COUNT] = {
 bool g_hotkeyRegistered[HOTKEY_ACTION_COUNT] = {};
 int g_hotkeyCapture = -1;
 
-// 准心图片映射
+// Resource catalog entry. Runtime image objects live in the layer/cache models.
 struct CrosshairInfo {
     std::wstring name;
     std::wstring path;
@@ -396,7 +424,7 @@ int g_crosshairLayer = 0;
 const int LAYER_MIN = 0;
 const int LAYER_MAX = 99;
 
-// 准心缩放
+// Selected-layer scale bridge.
 float g_crosshairScale = 1.0f;  // 默认缩放比例 1.0
 const float SCALE_MIN = 0.5f;   // 最小50%
 const float SCALE_MAX = 2.0f;   // 最大200%
@@ -552,7 +580,7 @@ constexpr int COLOR_SWATCH_SIZE = 24;
 constexpr int COLOR_SWATCH_GAP = 8;
 constexpr int COLOR_PICKER_WIDTH = 42;
 
-// 预览窗口相关
+// Main editor window state.
 HWND g_hwndPreview = nullptr;
 bool g_bPreviewWindowVisible = false;
 HWND g_hwndPixelPreview = nullptr;
@@ -634,12 +662,7 @@ bool EnsurePixelPreviewBackBuffer(HDC reference, int width, int height) {
     return true;
 }
 
-// Switch动画相关（已移除动画，直接使用状态）
-float g_switchAnimPos = 0.0f;  // 0.0 = 关闭位置, 1.0 = 开启位置（不再使用动画）
-bool g_switchAnimating = false;  // 不再使用
-const UINT TIMER_SWITCH_ANIM = 100;  // 不再使用
-
-// 重置图标旋转动画
+// Reset-control animation state.
 float g_resetIconRotation = 0.0f;  // 当前旋转角度
 bool g_resetIconAnimating = false;  // 是否正在旋转动画
 const UINT TIMER_RESET_ANIM = 101;
@@ -659,33 +682,27 @@ bool g_hasInteractionPress = false;
 bool g_interactionPulseActive = false;
 ULONGLONG g_interactionPulseStarted = 0;
 
-// GIF动画相关
+// Animated-image playback state.
 int g_gifCurrentFrame = 0;  // 当前GIF帧索引
 int g_gifFrameCount = 0;  // GIF总帧数
 bool g_isGifAnimation = false;  // 是否是GIF动画
 GUID g_gifFrameDimension = FrameDimensionTime;  // GIF帧维度
-const float SWITCH_ANIM_SPEED = 0.2f;  // 动画速度（提高速度）
-const float SWITCH_ANIM_DAMPING = 0.85f;  // 阻尼系数（平滑过渡）
-
-// Tab切换相关
+// Resource category navigation state.
 std::vector<std::wstring> g_tabGroups;  // 所有的组名
 int g_currentTabIndex = 0;  // 当前选中的Tab索引
-std::vector<std::wstring> g_defaultSubgroups = {L"丁字", L"十字", L"圆点", L"战术", L"指示圈"};
+std::vector<std::wstring> g_defaultSubgroups = {L"普通", L"特殊"};
 int g_currentSubcategoryIndex = 0;
 float g_tabSliderPos = 0.0f;  // Tab滑块位置（动画用）
 int g_tabSliderTargetIndex = 0;  // 滑块目标Tab索引
 
-// 鼠标悬停状态
+// Pointer hover bookkeeping.
 int g_hoveredCrosshairIndex = -1;  // 当前鼠标悬停的准心索引（-1表示未悬停）
 int g_rightClickedCrosshairIndex = -1;  // 当前右键点击的准心索引（用于菜单操作）
-HWND g_hwndMenu = nullptr;  // 自定义菜单窗口
-bool g_menuItemHovered = false;  // 菜单项是否悬停
-
-// 自定义标题栏
+// Legacy custom-title metrics retained by auxiliary layouts.
 const int TITLEBAR_HEIGHT = 40;
 bool g_bCloseButtonHover = false;
 
-// 窗口类名和托盘ID
+// Stable Win32 class names and command identifiers.
 const wchar_t* CLASS_NAME = L"CrosshairWindowClass";
 const wchar_t* CENTER_DOT_CLASS_NAME = L"CrosshairCenterDotWindowClass";
 const wchar_t* PREVIEW_CLASS_NAME = L"CrosshairPreviewWindowClass";
@@ -707,13 +724,12 @@ const UINT IDM_COLOR_BASE = 3000;
 const UINT IDM_DELETE_CROSSHAIR = 4001;
 const UINT IDM_PRESET_BASE = 5000;
 
-// 热键ID
+// Global hotkey command base.
 const int HOTKEY_ID_BASE = 1;
 
-// 函数声明
+// ---- Cross-module entry points ------------------------------------------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK CenterDotWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK PixelPreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -763,6 +779,8 @@ bool HandleSettingsMouseDown(HWND hwnd, int x, int y);
 bool HandleSettingsMouseMove(HWND hwnd, int x);
 bool HandleSettingsMouseUp(HWND hwnd);
 static void ScrollSettingsTo(HWND hwnd, float target, bool animate = true);
+static SettingsLayout GetSettingsLayout(HWND hwnd, float scrollOverride = -1.0f);
+static fs::path QueryExecutableDirectory();
 bool HandleHotkeyCapture(HWND hwnd, WPARAM virtualKey);
 void CancelHotkeyCapture();
 void BeginInteractionFeedback(HWND hwnd, int x, int y);
@@ -941,7 +959,33 @@ static void ActivateExistingInstance() {
     SetForegroundWindow(mainWindow);
 }
 
-// 主函数
+static void LoadApplicationIcons(HINSTANCE instance, const fs::path& executableDirectory) {
+    const int largeWidth = GetSystemMetrics(SM_CXICON);
+    const int largeHeight = GetSystemMetrics(SM_CYICON);
+    const int smallWidth = GetSystemMetrics(SM_CXSMICON);
+    const int smallHeight = GetSystemMetrics(SM_CYSMICON);
+    g_hAppIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_MAINICON),
+        IMAGE_ICON, largeWidth, largeHeight, LR_DEFAULTCOLOR));
+    g_hAppIconSmall = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_MAINICON),
+        IMAGE_ICON, smallWidth, smallHeight, LR_DEFAULTCOLOR));
+
+    if ((!g_hAppIcon || !g_hAppIconSmall) && !executableDirectory.empty()) {
+        const fs::path fallbackIcon = executableDirectory / L"logo.ico";
+        if (fs::exists(fallbackIcon)) {
+            std::unique_ptr<Image> decoded(Image::FromFile(fallbackIcon.c_str()));
+            if (decoded && decoded->GetLastStatus() == Ok) {
+                if (!g_hAppIcon) g_hAppIcon = CreateSizedIconFromImage(decoded.get(), largeWidth);
+                if (!g_hAppIconSmall) g_hAppIconSmall =
+                    CreateSizedIconFromImage(decoded.get(), smallWidth);
+            }
+        }
+    }
+
+    if (!g_hAppIcon) g_hAppIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!g_hAppIconSmall) g_hAppIconSmall = g_hAppIcon;
+}
+
+// Startup is intentionally an orchestration layer; subsystems own their setup details.
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     SetProcessDPIAware();
     g_hInst = hInstance;
@@ -955,21 +999,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 0;
     }
     
-    // 获取程序所在目录并设置配置文件路径
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileName(nullptr, exePath, MAX_PATH);
-    std::wstring exeDir = exePath;
-    size_t lastSlash = exeDir.find_last_of(L"\\/");
-    if (lastSlash != std::wstring::npos) {
-        exeDir.resize(lastSlash);
-    }
-    g_configPath = exeDir + L"\\crosshair_config.ini";
-    // 直接构造绝对路径（exeDir已经是绝对路径）
-    g_resourceDir = exeDir + L"\\resource";
-    g_presetsDir = exeDir + L"\\presets";
-    CreateDirectory(g_presetsDir.c_str(), nullptr);  // 目录已存在时忽略错误
+    fs::path executableDirectory = QueryExecutableDirectory();
+    if (executableDirectory.empty()) executableDirectory = fs::current_path();
+    g_configPath = (executableDirectory / L"crosshair_config.ini").wstring();
+    g_resourceDir = (executableDirectory / L"resource").wstring();
+    g_presetsDir = (executableDirectory / L"presets").wstring();
+    CreateDirectoryW(g_presetsDir.c_str(), nullptr);
     
-    // 初始化 GDI+
+    // Bitmap decoding must be available before resource metadata is loaded.
     GdiplusStartupInput gdiplusStartupInput;
     ULONG_PTR gdiplusToken;
     Status status = GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
@@ -979,32 +1016,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 1;
     }
     
-    // 加载程序图标
-    // 优先从资源文件加载嵌入的图标（让exe文件本身显示图标）
-    g_hAppIcon = (HICON)LoadImage(hInstance, MAKEINTRESOURCE(IDI_MAINICON), IMAGE_ICON,
-        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
-    g_hAppIconSmall = (HICON)LoadImage(hInstance, MAKEINTRESOURCE(IDI_MAINICON), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    LoadApplicationIcons(hInstance, executableDirectory);
     
-    // 资源损坏或缺失时，也通过 GDI+ 解码实际像素，不直接读取 ICO 内部图标帧。
-    if (!g_hAppIcon || !g_hAppIconSmall) {
-        std::wstring logoPath = exeDir + L"\\logo.ico";
-        if (fs::exists(logoPath)) {
-            std::unique_ptr<Image> logo(Image::FromFile(logoPath.c_str()));
-            if (logo && logo->GetLastStatus() == Ok) {
-                if (!g_hAppIcon) g_hAppIcon = CreateSizedIconFromImage(
-                    logo.get(), GetSystemMetrics(SM_CXICON));
-                if (!g_hAppIconSmall) g_hAppIconSmall = CreateSizedIconFromImage(
-                    logo.get(), GetSystemMetrics(SM_CXSMICON));
-            }
-        }
-    }
-    
-    // 如果都没有，使用默认图标
-    if (!g_hAppIcon) g_hAppIcon = LoadIcon(nullptr, IDI_APPLICATION);
-    if (!g_hAppIconSmall) g_hAppIconSmall = g_hAppIcon;
-    
-    // 注册准心窗口类
+// Register the transparent overlay class.
     WNDCLASSEX wcex = {0};
     wcex.cbSize = sizeof(WNDCLASSEX);
     wcex.lpfnWndProc = WndProc;
@@ -1028,7 +1042,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     centerDotClass.hIconSm = nullptr;
     if (!RegisterClassEx(&centerDotClass)) return 1;
     
-    // 注册预览窗口类
+// Register the resizable main-editor class.
     WNDCLASSEX wcexPreview = {0};
     wcexPreview.cbSize = sizeof(WNDCLASSEX);
     wcexPreview.lpfnWndProc = ModernMainWndProc;
@@ -1060,7 +1074,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     presetClass.lpszClassName = PRESET_MANAGER_CLASS_NAME;
     if (!RegisterClassEx(&presetClass)) return 1;
     
-    // 注册自定义菜单窗口类
+// Register the menu compatibility class.
     WNDCLASSEX wcexMenu = {0};
     wcexMenu.cbSize = sizeof(WNDCLASSEX);
     wcexMenu.lpfnWndProc = MenuWndProc;
@@ -1075,7 +1089,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 1;
     }
     
-    // 创建窗口（隐藏、无边框、置顶、透明）
+// Create the non-activating layered overlay.
     g_hwndCrosshair = CreateWindowEx(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         CLASS_NAME,
@@ -1109,17 +1123,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     // 不再使用颜色键透明（会丢失PNG的alpha通道导致锯齿）。
     // 改为在 RenderCrosshair 中用 UpdateLayeredWindow + 32位ARGB位图做每像素alpha合成。
     
-    // 启动置顶保持定时器（每500ms强制置顶一次，兼容全屏游戏）
+// Periodically reassert overlay order at the established 500 ms interval.
     SetTimer(g_hwndCrosshair, TIMER_KEEP_TOPMOST, 500, nullptr);
     
-    // 加载准心图片
+// Populate the resource catalog before restoring layers.
     LoadCrosshairImages();
     g_centerDotVisible = GetPrivateProfileInt(
         L"Settings", L"CenterDotVisible", 0, g_configPath.c_str()) != 0;
     
-    // 检查是否加载了准心
+// Report a useful startup error when the catalog is empty.
     if (g_crosshairs.empty()) {
-        // 检查 resource 文件夹是否存在
+// Distinguish a missing catalog from an empty catalog.
         std::wstring resourceDirStr = GetResourceDir();
         fs::path resourceDir = resourceDirStr;
         if (!fs::exists(resourceDir)) {
@@ -1128,8 +1142,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
                 L"程序需要以下文件结构：\n"
                 L"  crosshair.exe\n"
                 L"  resource\\        ← 准心图片文件夹\n"
-                L"    ├── 丁字 (1).png\n"
-                L"    ├── 十字 (1).png\n"
+                L"    ├── 普通 (1).png\n"
+                L"    ├── 特殊 (1).png\n"
                 L"    └── ...\n\n"
                 L"请将 resource 文件夹复制到程序目录。",
                 L"缺少 resource 文件夹", 
@@ -1145,7 +1159,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         // 加载保存的配置（多图层模式：配置直接构建 g_layers）
         LoadConfig();
 
-        // 显示准心（根据配置中的显示状态）
+// Materialize the restored visibility state.
         if (g_bVisible) {
             ShowWindow(g_hwndCrosshair, SW_SHOW);
             SetWindowPos(g_hwndCrosshair, HWND_TOPMOST, 0, 0, 0, 0, 
@@ -1157,7 +1171,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     if (g_centerDotVisible) RenderCenterDot();
     
-    // 创建系统托盘图标
+// Attach the persistent notification-area entry.
     CreateTrayIcon(g_hwndCrosshair);
     
     // 启动即打开设置界面（任务栏可随时重新打开）。
@@ -1168,7 +1182,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     RegisterConfiguredHotkeys();
     
-    // 显示通知
+// Update the tray status payload.
     g_nid.uFlags |= NIF_INFO;
     wcscpy_s(g_nid.szInfoTitle, L"屏幕准心");
     std::wstring startupTip = L"程序已启动\n" + HotkeyBindingText(g_hotkeys[HOTKEY_TOGGLE]) +
@@ -1177,18 +1191,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     g_nid.dwInfoFlags = NIIF_INFO;
     Shell_NotifyIcon(NIM_MODIFY, &g_nid);
     
-    // 消息循环
+// Dispatch native input until shutdown.
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
     
-    // 清理
+// Release process-owned resources in reverse lifetime order.
     WaitForInteractiveRenderWorker();
     UnregisterConfiguredHotkeys();
     Shell_NotifyIcon(NIM_DELETE, &g_nid);
-    // 停止GIF动画定时器
+// Stop animated-source playback during teardown.
     if (g_hwndCrosshair) {
         KillTimer(g_hwndCrosshair, TIMER_GIF_ANIM);
     }
@@ -1245,11 +1259,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     return (int)msg.wParam;
 }
 
-// 窗口过程
+// The overlay procedure handles control messages only; pixels are uploaded by
+// RenderCrosshair through UpdateLayeredWindow.
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_PAINT: {
-            // 准心内容通过 UpdateLayeredWindow 绘制，这里仅做空绘制以验证绘制区域
+            // Validate the paint region without drawing over the layered surface.
             PAINTSTRUCT ps;
             BeginPaint(hwnd, &ps);
             EndPaint(hwnd, &ps);
@@ -1296,7 +1311,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     AddLayerFromResource(index);
                 }
             } else if (wmId >= IDM_COLOR_BASE && wmId < IDM_COLOR_BASE + 100) {
-                // 选择颜色
+// Route a palette command to the selected layer.
                 int colorIndex = wmId - IDM_COLOR_BASE;
                 if (colorIndex >= 0 && colorIndex < g_colors.size()) {
                     SelectCurrentCrosshairColor(colorIndex, g_colors[colorIndex].color);
@@ -1310,20 +1325,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int index = (int)wParam;
             if (index >= 0 && index < g_crosshairs.size()) {
                 AddLayerFromResource(index);
-                // 自动显示准心
+// Selecting a resource makes the overlay visible.
                 if (!g_bVisible) {
                     g_bVisible = true;
                     ShowWindow(g_hwndCrosshair, SW_SHOW);
                     SetWindowPos(g_hwndCrosshair, HWND_TOPMOST, 0, 0, 0, 0, 
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     
-                    // 刷新预览窗口以更新开关状态（无动画）
+// Reflect the new visibility state in the editor.
                     if (g_hwndPreview && g_bPreviewWindowVisible) {
                         InvalidateRect(g_hwndPreview, nullptr, FALSE);
                     }
                 }
                 
-                // 刷新预览窗口以更新选中状态
+// Reflect the new resource selection in the editor.
                 if (g_hwndPreview && g_bPreviewWindowVisible) {
                     InvalidateRect(g_hwndPreview, nullptr, FALSE);
                     UpdateWindow(g_hwndPreview);
@@ -1357,16 +1372,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     StartInteractiveRenderWorker();
                 }
             } else if (wParam == TIMER_KEEP_TOPMOST) {
-                // 定期强制窗口置顶（对抗全屏游戏）
+                // Reassert overlay ordering without activating the window.
                 if (!g_inSizeMove) UpdateOverlayZOrder();
             } else if (wParam == TIMER_GIF_ANIM) {
-                // GIF动画帧更新
+                // Advance animated sources on the overlay timer.
                 if (g_isGifAnimation && g_pCurrentImage && g_gifFrameCount > 1) {
-                    // 切换到下一帧
                     g_gifCurrentFrame = (g_gifCurrentFrame + 1) % g_gifFrameCount;
                     g_pCurrentImage->SelectActiveFrame(&g_gifFrameDimension, g_gifCurrentFrame);
                     
-                    // 用 UpdateLayeredWindow 重新渲染新帧
                     RenderCrosshair();
                 }
             }
@@ -1374,7 +1387,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         
         case WM_DESTROY:
-            // 清理定时器
+            // Timers belong to the hidden overlay window.
             KillTimer(hwnd, TIMER_KEEP_TOPMOST);
             KillTimer(hwnd, TIMER_GIF_ANIM);
             KillTimer(hwnd, TIMER_INTERACTIVE_RENDER);
@@ -1401,73 +1414,65 @@ LRESULT CALLBACK CenterDotWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
-// 加载准心图片
+static bool IsSupportedCrosshairImage(const fs::path& path) {
+    static const std::vector<std::wstring> supportedExtensions = {
+        L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".tif", L".tiff", L".ico"
+    };
+    std::wstring extension = path.extension().wstring();
+    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+    return std::find(supportedExtensions.begin(), supportedExtensions.end(), extension) !=
+        supportedExtensions.end();
+}
+
+static bool IsCatalogDecoration(const fs::path& path) {
+    const std::wstring filename = path.filename().wstring();
+    return filename == L"bg.png" || filename == L"logo.png";
+}
+
+static CrosshairInfo DescribeCrosshairFile(const fs::directory_entry& entry,
+    const fs::path& catalogRoot) {
+    CrosshairInfo item;
+    item.name = entry.path().stem().wstring();
+    item.path = fs::absolute(entry.path()).wstring();
+    item.group = GetGroupName(item.name);
+
+    std::error_code relativeError;
+    fs::path relative = fs::relative(entry.path(), catalogRoot, relativeError);
+    const bool hasRootFolder = !relativeError && relative.begin() != relative.end();
+    item.custom = hasRootFolder && relative.begin()->wstring() == L"自定义";
+    if (!item.custom && item.group == L"自定义") item.group = L"特殊";
+
+    if (item.custom) {
+        std::unique_ptr<Image> source(Image::FromFile(item.path.c_str()));
+        item.tintable = ImageAnalysis::IsTintable(source.get());
+    }
+    return item;
+}
+
 void LoadCrosshairImages() {
-    std::wstring resourceDirStr = GetResourceDir();
-    fs::path resourceDir = resourceDirStr;
-    
-    if (!fs::exists(resourceDir) || !fs::is_directory(resourceDir)) {
+    const fs::path catalogRoot(GetResourceDir());
+    if (!fs::exists(catalogRoot) || !fs::is_directory(catalogRoot)) {
         MessageBox(nullptr, L"resource 文件夹不存在！", L"警告", MB_ICONWARNING);
         return;
     }
-    
-    std::vector<std::wstring> extensions = {L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".tif", L".tiff", L".ico"};
 
-    for (const auto& entry : fs::recursive_directory_iterator(resourceDir)) {
-        if (!entry.is_regular_file()) continue;
-        
-        std::wstring ext = entry.path().extension().wstring();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-        
-        if (std::find(extensions.begin(), extensions.end(), ext) != extensions.end()) {
-            // 排除非准心图片（bg.png 用作背景，logo.png 用作图标）
-            std::wstring filename = entry.path().filename().wstring();
-            if (filename == L"bg.png" || filename == L"logo.png") {
-                continue;
-            }
-            
-            CrosshairInfo info;
-            info.name = entry.path().stem().wstring();
-            info.path = fs::absolute(entry.path()).wstring();
-            info.group = GetGroupName(info.name);
-            std::error_code relativeError;
-            fs::path relative = fs::relative(entry.path(), resourceDir, relativeError);
-            std::wstring rootFolder;
-            if (!relativeError && relative.begin() != relative.end()) rootFolder = relative.begin()->wstring();
-            info.custom = rootFolder == L"自定义" ||
-                (rootFolder != L"默认" && info.group == L"自定义");
-            if (!info.custom && info.group == L"自定义") info.group = L"战术";
-            if (info.custom) {
-                std::unique_ptr<Image> analysisImage(Image::FromFile(info.path.c_str()));
-                info.tintable = ImageAnalysis::IsTintable(analysisImage.get());
-            } else {
-                info.tintable = true;
-            }
-            g_crosshairs.push_back(info);
-        }
+    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(catalogRoot)) {
+        if (!entry.is_regular_file() || !IsSupportedCrosshairImage(entry.path()) ||
+            IsCatalogDecoration(entry.path())) continue;
+        g_crosshairs.push_back(DescribeCrosshairFile(entry, catalogRoot));
     }
-    
-    // 按分组和名称排序
-    std::sort(g_crosshairs.begin(), g_crosshairs.end(), 
-        [](const CrosshairInfo& a, const CrosshairInfo& b) {
-            if (a.custom != b.custom) return !a.custom;
-            if (a.group != b.group) return a.group < b.group;
-            return a.name < b.name;
+
+    std::sort(g_crosshairs.begin(), g_crosshairs.end(),
+        [](const CrosshairInfo& left, const CrosshairInfo& right) {
+            if (left.custom != right.custom) return !left.custom;
+            if (left.group != right.group) return left.group < right.group;
+            return left.name < right.name;
         });
 
     g_tabGroups = {L"默认准星", L"自定义"};
     g_currentTabIndex = std::max(0, std::min(1, g_currentTabIndex));
     g_currentSubcategoryIndex = std::max(0,
         std::min((int)g_defaultSubgroups.size() - 1, g_currentSubcategoryIndex));
-}
-
-static bool IsSupportedCrosshairImage(const fs::path& path) {
-    static const std::vector<std::wstring> extensions = {
-        L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".tif", L".tiff", L".ico"
-    };
-    std::wstring extension = path.extension().wstring();
-    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
-    return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
 }
 
 static fs::path GetCustomResourceDirectory() {
@@ -1616,62 +1621,42 @@ void HandleCustomCrosshairDrop(HWND owner, HDROP drop) {
     ImportCustomCrosshairFiles(owner, files);
 }
 
-// 获取准心分组名称
+// Classify legacy and current filenames into the two built-in collections.
 std::wstring GetGroupName(const std::wstring& name) {
-    if (name.find(L"丁字") != std::wstring::npos) return L"丁字";
-    if (name.find(L"十字") != std::wstring::npos) return L"十字";
-    if (name.find(L"圆点") != std::wstring::npos) return L"圆点";
-    if (name.find(L"小圆") != std::wstring::npos) return L"圆点";
-    if (name.find(L"指示圈") != std::wstring::npos) return L"指示圈";
-    if (name.find(L"战术") != std::wstring::npos || name.find(L"M145") != std::wstring::npos) 
-        return L"战术";
+    if (name.find(L"普通") != std::wstring::npos || name.find(L"丁字") != std::wstring::npos ||
+        name.find(L"十字") != std::wstring::npos || name.find(L"圆点") != std::wstring::npos ||
+        name.find(L"小圆") != std::wstring::npos) return L"普通";
+    if (name.find(L"特殊") != std::wstring::npos || name.find(L"指示圈") != std::wstring::npos ||
+        name.find(L"战术") != std::wstring::npos || name.find(L"M145") != std::wstring::npos)
+        return L"特殊";
     return L"自定义";
 }
 
-// 获取resource目录的绝对路径（使用exe目录）
-std::wstring GetResourceDir() {
-    // 优先使用全局变量，确保一致性
-    if (!g_resourceDir.empty()) {
-        return g_resourceDir;
-    }
-
-    // 使用GetModuleFileName获取exe完整路径
-    wchar_t exePath[MAX_PATH];
-    DWORD result = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    if (result == 0 || result == MAX_PATH) {
-        // 获取失败，使用应用数据目录作为后备
-        char appDataPath[MAX_PATH];
-        if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL, 0, appDataPath))) {
-            std::string pathStr = std::string(appDataPath) + "\\Crosshair\\resource";
-            return std::wstring(pathStr.begin(), pathStr.end());
-        }
-        return L"./resource"; // 最后的回退方案
-    }
-
-    // 将exePath复制到一个可以修改的缓冲区
-    wchar_t exeDir[MAX_PATH];
-    wcscpy_s(exeDir, exePath);
-
-    // 使用PathRemoveFileSpec移除文件名，只保留目录
-    if (PathRemoveFileSpecW(exeDir)) {
-        // 拼接resource路径
-        std::wstring resourcePath = std::wstring(exeDir) + L"\\resource";
-        return resourcePath;
-    }
-
-    // 如果PathRemoveFileSpec失败，手动查找最后一个斜杠
-    std::wstring exePathStr = exePath;
-    size_t lastSlash = exePathStr.find_last_of(L"\\/");
-    if (lastSlash != std::wstring::npos) {
-        exePathStr.resize(lastSlash);
-        return exePathStr + L"\\resource";
-    }
-
-    // 最后的回退方案
-    return L"./resource";
+static fs::path QueryExecutableDirectory() {
+    wchar_t modulePath[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath, _countof(modulePath));
+    if (length == 0 || length >= _countof(modulePath)) return {};
+    return fs::path(modulePath).parent_path();
 }
 
-// 从 GDI+ Image 创建 HICON
+static fs::path ResourceFallbackDirectory() {
+    wchar_t appData[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
+        return fs::path(appData) / L"Crosshair" / L"resource";
+    }
+    return fs::path(L".") / L"resource";
+}
+
+std::wstring GetResourceDir() {
+    if (!g_resourceDir.empty()) return g_resourceDir;
+    const fs::path executableDirectory = QueryExecutableDirectory();
+    const fs::path resolved = executableDirectory.empty()
+        ? ResourceFallbackDirectory()
+        : executableDirectory / L"resource";
+    return resolved.wstring();
+}
+
+// Convert decoded pixels rather than trusting an ICO file's embedded frame order.
 HICON CreateIconFromImage(Image* img) {
     if (!img || img->GetLastStatus() != Ok) return nullptr;
     int size = std::max(1, std::max((int)img->GetWidth(), (int)img->GetHeight()));
@@ -1697,47 +1682,51 @@ HICON CreateSizedIconFromImage(Image* img, int size) {
     return bitmap.GetHICON(&icon) == Ok ? icon : nullptr;
 }
 
-// 创建系统托盘图标
 void CreateTrayIcon(HWND hwnd) {
-    g_nid.cbSize = sizeof(NOTIFYICONDATA);
+    g_nid = {};
+    g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
     g_nid.uID = TRAY_ID;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    
     g_nid.hIcon = g_hAppIconSmall ? g_hAppIconSmall : LoadIcon(nullptr, IDI_APPLICATION);
     wcscpy_s(g_nid.szTip, L"Crosshair Studio - 单击打开，右键选择预设");
-    
-    Shell_NotifyIcon(NIM_ADD, &g_nid);
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
 
-// 显示托盘右键菜单
 void ShowContextMenu(HWND hwnd) {
-    POINT pt;
-    GetCursorPos(&pt);
+    POINT anchor = {};
+    GetCursorPos(&anchor);
     std::vector<std::wstring> presets = ListPresets();
     std::sort(presets.begin(), presets.end());
 
-    UINT command = TrayMenu::Show(hwnd, pt, g_bVisible, presets, g_currentPresetName,
+    const UINT command = TrayMenu::Show(hwnd, anchor, g_bVisible, presets, g_currentPresetName,
         IDM_TOGGLE, IDM_OPEN_SETTINGS, IDM_EXIT, IDM_PRESET_BASE);
 
-    if (command == IDM_TOGGLE) ToggleVisibility();
-    else if (command == IDM_OPEN_SETTINGS) {
-        WakeMainWindow();
-        SetMainPanel(UI::PanelId::Settings);
-    }
-    else if (command == IDM_EXIT) PostQuitMessage(0);
-    else if (command >= IDM_PRESET_BASE && command < IDM_PRESET_BASE + presets.size()) {
-        const std::wstring& name = presets[command - IDM_PRESET_BASE];
-        if (LoadPreset(name)) {
-            g_currentPresetName = name;
-            g_presetManagerItems = presets;
-            g_presetManagerSelection = (int)(command - IDM_PRESET_BASE);
-            UpdateEditControls();
-            if (g_hwndPreview) InvalidateRect(g_hwndPreview, nullptr, FALSE);
-        }
+    switch (command) {
+        case IDM_TOGGLE:
+            ToggleVisibility();
+            return;
+        case IDM_OPEN_SETTINGS:
+            WakeMainWindow();
+            SetMainPanel(UI::PanelId::Settings);
+            return;
+        case IDM_EXIT:
+            PostQuitMessage(0);
+            return;
+        default:
+            break;
     }
 
+    const size_t presetIndex = command >= IDM_PRESET_BASE
+        ? static_cast<size_t>(command - IDM_PRESET_BASE)
+        : presets.size();
+    if (presetIndex >= presets.size() || !LoadPreset(presets[presetIndex])) return;
+    g_currentPresetName = presets[presetIndex];
+    g_presetManagerItems = presets;
+    g_presetManagerSelection = static_cast<int>(presetIndex);
+    UpdateEditControls();
+    if (g_hwndPreview) InvalidateRect(g_hwndPreview, nullptr, FALSE);
 }
 
 void WakeMainWindow() {
@@ -1921,17 +1910,17 @@ bool HandleHotkeyCapture(HWND hwnd, WPARAM virtualKey) {
     return true;
 }
 
-// 设置准心
+// Replace the active single-resource image.
 void SetCrosshair(int index) {
     if (index < 0 || index >= g_crosshairs.size()) return;
     
-    // 删除旧图片
+// Release the previously decoded source.
     if (g_pCurrentImage) {
         delete g_pCurrentImage;
         g_pCurrentImage = nullptr;
     }
     
-    // 加载新图片
+// Decode the newly selected resource.
     g_pCurrentImage = Image::FromFile(g_crosshairs[index].path.c_str());
     
     if (!g_pCurrentImage || g_pCurrentImage->GetLastStatus() != Ok) {
@@ -1941,23 +1930,23 @@ void SetCrosshair(int index) {
     
     g_currentIndex = index;
     
-    // 停止之前的GIF动画定时器
+// Cancel playback associated with the previous source.
     KillTimer(g_hwndCrosshair, TIMER_GIF_ANIM);
     g_isGifAnimation = false;
     g_gifCurrentFrame = 0;
     g_gifFrameCount = 0;
     
-    // 检测是否是GIF文件并获取帧信息
+// Initialize animation metadata only for timeline-capable sources.
     std::wstring ext = g_crosshairs[index].path;
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
     if (ext.find(L".gif") != std::wstring::npos) {
-        // 获取GIF帧数
+// Read the source timeline length.
         UINT frameCount = g_pCurrentImage->GetFrameDimensionsCount();
         if (frameCount > 0) {
             GUID* pDimensionIDs = new GUID[frameCount];
             g_pCurrentImage->GetFrameDimensionsList(pDimensionIDs, frameCount);
             
-            // 查找时间维度
+// Locate the animated image timeline dimension.
             for (UINT i = 0; i < frameCount; i++) {
                 if (pDimensionIDs[i] == FrameDimensionTime) {
                     g_gifFrameCount = g_pCurrentImage->GetFrameCount(&pDimensionIDs[i]);
@@ -1965,9 +1954,9 @@ void SetCrosshair(int index) {
                         g_isGifAnimation = true;
                         g_gifFrameDimension = FrameDimensionTime;
                         g_gifCurrentFrame = 0;
-                        // 设置为第一帧
+// Rewind the animated source before playback.
                         g_pCurrentImage->SelectActiveFrame(&g_gifFrameDimension, 0);
-                        // 启动GIF动画定时器（每50ms更新一次，约20fps）
+// Schedule animated-image frames at the existing 50 ms cadence.
                         SetTimer(g_hwndCrosshair, TIMER_GIF_ANIM, 50, nullptr);
                     }
                     break;
@@ -1978,24 +1967,24 @@ void SetCrosshair(int index) {
     }
     
     // 窗口全屏定位由 RenderCrosshair 统一处理，这里不再调整窗口大小
-    // 如果不是自定义准心，应用当前颜色到准心
+// Built-in monochrome assets inherit the selected tint.
     if (g_crosshairs[index].tintable) {
     ApplyColorToCrosshair();
     } else {
-        // 自定义准心不应用颜色，直接刷新显示
+// Preserve original pixels for non-tintable custom artwork.
         RenderCrosshair();
     }
     
     // 用 UpdateLayeredWindow 重新渲染
     RenderCrosshair();
     
-    // 保存配置
+// Persist the committed state.
     SaveConfig();
     
-    // 不再显示通知，避免打扰用户
+// Keep this action silent in normal operation.
 }
 
-// 切换显示/隐藏
+// Apply the opposite overlay visibility state.
 void ToggleVisibility() {
     g_bVisible = !g_bVisible;
     ShowWindow(g_hwndCrosshair, (g_bVisible && !g_calibrationActive) ? SW_SHOW : SW_HIDE);
@@ -2009,10 +1998,10 @@ void ToggleVisibility() {
         RenderCrosshair();
     }
     
-    // 保存配置
+    // Persist the visibility transition.
     SaveConfig();
     
-    // 如果预览窗口打开，刷新显示（无动画）
+// Refresh an open editor immediately.
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, FALSE);
     }
@@ -3146,6 +3135,49 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         case WM_TIMER:
             if (wParam == TIMER_SETTINGS_SCROLL) {
+                if (g_settingsScrollInertia) {
+                    ULONGLONG now = GetTickCount64();
+                    float dt = (float)std::min<ULONGLONG>(40,
+                        std::max<ULONGLONG>(1, now - g_settingsScrollLastTick)) / 1000.0f;
+                    g_settingsScrollLastTick = now;
+                    SettingsLayout layout = GetSettingsLayout(hwnd);
+                    g_settingsScrollTarget = std::max(0.0f,
+                        std::min((float)layout.maxScroll, g_settingsScrollTarget));
+
+                    // Exact critically damped spring integration. New wheel packets
+                    // only move the target, so continuous scrolling never restarts an
+                    // easing curve or stalls the UI thread.
+                    constexpr float angularFrequency = 26.0f;
+                    float displacement = g_settingsScroll - g_settingsScrollTarget;
+                    float spring = g_settingsScrollVelocity + angularFrequency * displacement;
+                    float decay = std::exp(-angularFrequency * dt);
+                    displacement = (displacement + spring * dt) * decay;
+                    g_settingsScrollVelocity =
+                        (g_settingsScrollVelocity - angularFrequency * spring * dt) * decay;
+                    g_settingsScroll = g_settingsScrollTarget + displacement;
+                    bool settled = std::fabs(g_settingsScroll - g_settingsScrollTarget) < 0.15f &&
+                        std::fabs(g_settingsScrollVelocity) < 3.0f;
+                    if (settled) {
+                        g_settingsScroll = g_settingsScrollTarget;
+                        g_settingsScrollVelocity = 0.0f;
+                        g_settingsScrollInertia = false;
+                        KillTimer(hwnd, TIMER_SETTINGS_SCROLL);
+                        if (g_settingsTimerResolutionActive) {
+                            timeEndPeriod(1);
+                            g_settingsTimerResolutionActive = false;
+                        }
+                    }
+                    UI::ShellLayout shell = UI::GetShellLayout(hwnd);
+                    RECT viewport = {shell.content.left, shell.content.top + 52,
+                        shell.content.right, shell.content.bottom};
+                    InvalidateRect(hwnd, &viewport, FALSE);
+                    if (settled) {
+                        RECT navigation = {shell.content.left, shell.content.top,
+                            shell.content.right, shell.content.top + 42};
+                        InvalidateRect(hwnd, &navigation, FALSE);
+                    }
+                    return 0;
+                }
                 constexpr float durationMs = 220.0f;
                 float elapsed = (float)(GetTickCount64() - g_settingsScrollAnimationStarted);
                 float progress = std::max(0.0f, std::min(1.0f, elapsed / durationMs));
@@ -3156,6 +3188,10 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 if (progress >= 1.0f) {
                     g_settingsScroll = g_settingsScrollTarget;
                     KillTimer(hwnd, TIMER_SETTINGS_SCROLL);
+                    if (g_settingsTimerResolutionActive) {
+                        timeEndPeriod(1);
+                        g_settingsTimerResolutionActive = false;
+                    }
                 }
                 UI::ShellLayout shell = UI::GetShellLayout(hwnd);
                 RECT viewport = {shell.content.left, shell.content.top + 52,
@@ -3209,7 +3245,17 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (g_activePanel == UI::PanelId::Settings) {
                 float delta = (float)GET_WHEEL_DELTA_WPARAM(wParam);
                 ClearInteractionHover(hwnd);
-                ScrollSettingsTo(hwnd, g_settingsScrollTarget - delta * 0.75f);
+                SettingsLayout layout = GetSettingsLayout(hwnd);
+                if (!g_settingsScrollInertia) g_settingsScrollTarget = g_settingsScroll;
+                g_settingsScrollTarget = std::max(0.0f, std::min((float)layout.maxScroll,
+                    g_settingsScrollTarget - delta * 0.75f));
+                g_settingsScrollInertia = true;
+                g_settingsScrollLastTick = GetTickCount64();
+                if (!g_settingsTimerResolutionActive) {
+                    timeBeginPeriod(1);
+                    g_settingsTimerResolutionActive = true;
+                }
+                SetTimer(hwnd, TIMER_SETTINGS_SCROLL, 15, nullptr);
                 return 0;
             }
             break;
@@ -3264,6 +3310,10 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_UI_FEEDBACK);
             KillTimer(hwnd, TIMER_SETTINGS_SCROLL);
+            if (g_settingsTimerResolutionActive) {
+                timeEndPeriod(1);
+                g_settingsTimerResolutionActive = false;
+            }
             if (g_uiEditBrush) { DeleteObject(g_uiEditBrush); g_uiEditBrush = nullptr; }
             g_hwndPreview=nullptr;g_bPreviewWindowVisible=false;
             return 0;
@@ -4390,33 +4440,7 @@ void ShowPresetManagerWindow(){
     SetMainPanel(UI::PanelId::Presets);
 }
 
-struct SettingsLayout {
-    RECT navigation = {};
-    RECT navigationTabs[3] = {};
-    RECT viewport = {};
-    RECT closeBehavior[2] = {};
-    RECT hotkeyBoxes[HOTKEY_ACTION_COUNT] = {};
-    RECT restoreHotkeys = {};
-    RECT themeCards[10] = {};
-    RECT colorButtons[4] = {};
-    RECT chooseBackground = {};
-    RECT clearBackground = {};
-    RECT opacityTrack = {};
-    RECT blurTrack = {};
-    int generalSectionY = 0;
-    int closeItemY = 0;
-    int shortcutSectionY = 0;
-    int themeSectionY = 0;
-    int presetThemeY = 0;
-    int customSectionY = 0;
-    int colorSectionY = 0;
-    int backgroundSectionY = 0;
-    int maxScroll = 0;
-};
-
-constexpr int SETTINGS_CONTENT_HEIGHT = 1016;
-
-static SettingsLayout GetSettingsLayout(HWND hwnd, float scrollOverride = -1.0f) {
+static SettingsLayout GetSettingsLayout(HWND hwnd, float scrollOverride) {
     UI::ShellLayout shell = UI::GetShellLayout(hwnd);
     SettingsLayout layout;
     int contentWidth = shell.content.right - shell.content.left;
@@ -4485,15 +4509,25 @@ static SettingsLayout GetSettingsLayout(HWND hwnd, float scrollOverride = -1.0f)
 static void ScrollSettingsTo(HWND hwnd, float target, bool animate) {
     SettingsLayout layout = GetSettingsLayout(hwnd);
     g_settingsScrollTarget = std::max(0.0f, std::min((float)layout.maxScroll, target));
+    g_settingsScrollInertia = false;
+    g_settingsScrollVelocity = 0.0f;
     if (!animate) {
         g_settingsScroll = g_settingsScrollTarget;
         KillTimer(hwnd, TIMER_SETTINGS_SCROLL);
+        if (g_settingsTimerResolutionActive) {
+            timeEndPeriod(1);
+            g_settingsTimerResolutionActive = false;
+        }
         InvalidateRect(hwnd, &layout.viewport, FALSE);
         return;
     }
     g_settingsScrollStart = g_settingsScroll;
     g_settingsScrollAnimationStarted = GetTickCount64();
-    SetTimer(hwnd, TIMER_SETTINGS_SCROLL, 16, nullptr);
+    if (!g_settingsTimerResolutionActive) {
+        timeBeginPeriod(1);
+        g_settingsTimerResolutionActive = true;
+    }
+    SetTimer(hwnd, TIMER_SETTINGS_SCROLL, 15, nullptr);
 }
 
 static void ApplyWindowAppearance(HWND hwnd) {
@@ -4834,8 +4868,21 @@ void DrawSettingsPanel(Graphics& graphics, HWND hwnd) {
     SettingsLayout layout = GetSettingsLayout(hwnd);
     bool cached = EnsureSettingsRenderCache(hwnd);
     if (cached) {
-        graphics.DrawImage(g_settingsChromeCache.get(), 0, 0,
-            g_settingsCacheWidth, g_settingsCacheHeight);
+        RectF visible = {};
+        graphics.GetVisibleClipBounds(&visible);
+        int left = std::max(0, (int)std::floor(visible.X));
+        int top = std::max(0, (int)std::floor(visible.Y));
+        int right = std::min(g_settingsCacheWidth,
+            (int)std::ceil(visible.X + visible.Width));
+        int bottom = std::min(g_settingsCacheHeight,
+            (int)std::ceil(visible.Y + visible.Height));
+        if (right > left && bottom > top) {
+            graphics.SetCompositingQuality(CompositingQualityHighSpeed);
+            graphics.SetInterpolationMode(InterpolationModeNearestNeighbor);
+            graphics.DrawImage(g_settingsChromeCache.get(),
+                Rect(left, top, right - left, bottom - top),
+                left, top, right - left, bottom - top, UnitPixel);
+        }
     } else {
         DrawSettingsChrome(graphics, hwnd);
     }
@@ -5206,1251 +5253,8 @@ void DrawApplicationShell(Graphics& graphics, HWND hwnd) {
     else DrawModernMain(graphics, hwnd);
 }
 
-// 预览窗口过程
-LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    const int ITEM_WIDTH = 145;
-    const int ITEM_HEIGHT = 100;
-    const int ITEM_GAP = 12;
-    const int ITEMS_PER_ROW = 4;
-    const int MARGIN = 24;
-    
-    switch (msg) {
-        case WM_CREATE: {
-            // Switch动画已移除，不再需要初始化动画位置
-            
-            // 不再使用滚动条，改用Tab标签页切换
-            return 0;
-        }
-        
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
-            
-            // 获取客户区大小
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            
-            if (!EnsureUIBackBuffer(hdc, rc.right, rc.bottom)) {
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
-            HDC hdcMem = g_uiBufferDC;
-            
-            // Draw the settings workspace from shared design tokens.
-            Graphics graphics(hdcMem);
-            graphics.SetSmoothingMode(SmoothingModeHighQuality);
-            graphics.SetTextRenderingHint(TextRenderingHintAntiAlias);
-
-            SolidBrush backgroundBrush(UI::BG);
-            graphics.FillRectangle(&backgroundBrush, 0, 0, rc.right, rc.bottom);
-
-            // A restrained title bar keeps window actions and product identity clear.
-            SolidBrush titleBarBrush(UI::TOPBAR);
-            graphics.FillRectangle(&titleBarBrush, 0, 0, rc.right, TITLEBAR_HEIGHT);
-            Pen titleDivider(UI::BORDER, 1.0f);
-            graphics.DrawLine(&titleDivider, 0, TITLEBAR_HEIGHT - 1, rc.right, TITLEBAR_HEIGHT - 1);
-            
-            // 绘制关闭按钮（纯图标，无背景）- 右边距较小
-            const int closeButtonSize = 40;
-            const int closeButtonMargin = 8;  // 关闭按钮专用较小边距
-            const int closeButtonX = rc.right - closeButtonMargin - closeButtonSize;
-            const int closeButtonY = 0;
-            
-            // 绘制 X 图标（简洁线条）- 悬停时变白，无背景
-            // 默认颜色：80%不透明的灰色 (类似 color-mix oklab)
-            // 悬停颜色：纯白色
-            Color closeIconColor = g_bCloseButtonHover 
-                ? Color(255, 255, 255, 255)      // 悬停：纯白色
-                : Color(204, 163, 163, 163);     // 默认：80%不透明灰色 (204/255 ≈ 0.8)
-            Pen closePen(closeIconColor, 1.5f);
-            closePen.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
-            int iconMargin = 14;
-            graphics.DrawLine(&closePen, 
-                closeButtonX + iconMargin, closeButtonY + iconMargin,
-                closeButtonX + closeButtonSize - iconMargin, closeButtonY + closeButtonSize - iconMargin);
-            graphics.DrawLine(&closePen, 
-                closeButtonX + closeButtonSize - iconMargin, closeButtonY + iconMargin,
-                closeButtonX + iconMargin, closeButtonY + closeButtonSize - iconMargin);
-            
-            Font appFont(UI::FONT, 9, FontStyleBold);
-            SolidBrush appBrush(UI::TEXT_MUTED);
-            graphics.DrawString(L"CROSSHAIR STUDIO", -1, &appFont, PointF(MARGIN, 13), &appBrush);
-
-            Font titleFont(UI::FONT, 18, FontStyleBold);
-            SolidBrush titleBrush(UI::TEXT);
-            graphics.DrawString(L"准心工作台", -1, &titleFont, PointF(MARGIN, TITLEBAR_HEIGHT + 14), &titleBrush);
-            Font subtitleFont(UI::FONT, 9, FontStyleRegular);
-            SolidBrush subtitleBrush(UI::TEXT_MUTED);
-            graphics.DrawString(L"实时调整当前图层与资源", -1, &subtitleFont,
-                PointF(MARGIN, TITLEBAR_HEIGHT + 48), &subtitleBrush);
-            
-            // 绘制Switch滑块（开关按钮，带动画）- 放在右侧（调小尺寸）
-            const int switchWidth = 50;   // 从60改为50
-            const int switchHeight = 26;  // 从30改为26
-            const int switchX = rc.right - MARGIN - switchWidth;  // 右对齐
-            const int switchY = TITLEBAR_HEIGHT + 20;
-            
-            // 滑块轨道背景
-            GraphicsPath switchPath;
-            switchPath.AddArc(switchX, switchY, switchHeight, switchHeight, 90.0f, 180.0f);
-            switchPath.AddArc(switchX + switchWidth - switchHeight, switchY, switchHeight, switchHeight, 270.0f, 180.0f);
-            switchPath.CloseFigure();
-            
-            // 根据显示状态直接设置轨道颜色（无动画）
-            // 关闭时：深黑色 (30, 30, 30) - 与Tab栏风格一致
-            // 开启时：绿色 (76, 175, 80)
-            Color trackColor = g_bVisible ? UI::ACCENT : UI::SURFACE_ALT;
-            SolidBrush trackBrush(trackColor);
-            graphics.FillPath(&trackBrush, &switchPath);
-            
-            // 绘制滑块圆形按钮（直接根据状态定位，无动画）
-            int thumbMinX = switchX + 3;
-            int thumbMaxX = switchX + switchWidth - switchHeight + 3;
-            int thumbX = g_bVisible ? thumbMaxX : thumbMinX;
-            int thumbY = switchY + 3;
-            int thumbSize = switchHeight - 6;
-            
-            SolidBrush thumbBrush(Color(255, 255, 255, 255));  // 白色圆形按钮
-            graphics.FillEllipse(&thumbBrush, thumbX, thumbY, thumbSize, thumbSize);
-            
-            
-            Font stateFont(UI::FONT, 9, FontStyleBold);
-            SolidBrush stateBrush(g_bVisible ? UI::ACCENT : UI::TEXT_MUTED);
-            graphics.DrawString(g_bVisible ? L"已启用" : L"已暂停", -1, &stateFont,
-                PointF((float)(switchX - 52), (float)(switchY + 3)), &stateBrush);
-
-            DrawLivePreview(graphics);
-            UI::SectionLabel(graphics, L"颜色", L"应用于当前内置准心", RIGHT_X, TITLEBAR_HEIGHT + 66);
-            
-            // 绘制圆形颜色选择 - 一行显示所有颜色
-            const int COLOR_SIZE = 26;
-            const int COLOR_SPACING = 12;
-            int colorStartX = RIGHT_X + 188;
-            int colorStartY = TITLEBAR_HEIGHT + 62;
-            
-            for (size_t i = 0; i < g_colors.size(); ++i) {
-                int colorX = colorStartX + i * (COLOR_SIZE + COLOR_SPACING);
-                int colorY = colorStartY;
-                
-                // 填充颜色（圆形）
-                SolidBrush colorBrush(g_colors[i].color);
-                graphics.FillEllipse(&colorBrush, colorX, colorY, COLOR_SIZE, COLOR_SIZE);
-                
-                // 绘制边框和选中状态
-                if (i == g_currentColorIndex) {
-                    // 选中态：70%透明灰色描边（较细）
-                    Pen glowPen(UI::ACCENT, 2.0f);
-                    graphics.DrawEllipse(&glowPen, colorX - 2, colorY - 2, COLOR_SIZE + 4, COLOR_SIZE + 4);
-                    Pen borderPen(UI::TEXT, 1.0f);
-                    graphics.DrawEllipse(&borderPen, colorX, colorY, COLOR_SIZE, COLOR_SIZE);
-                } else {
-                    // 未选中态：深灰色边框
-                    Pen borderPen(UI::BORDER, 1.0f);
-                    graphics.DrawEllipse(&borderPen, colorX, colorY, COLOR_SIZE, COLOR_SIZE);
-                }
-            }
-            
-            // ============ 参数调节区（统一行：标签 + 滑块 + [−][值][+] + 重置）============
-            // 半透明卡片背景，提升层次感
-            {
-                UI::SectionLabel(graphics, L"外观与位置", L"选中图层", RIGHT_X, ROW_SCALE_Y - 40);
-                int cardX = RIGHT_X;
-                int cardY = ROW_SCALE_Y - 16;
-                int cardW = RIGHT_W;
-                int cardH = PARAM_CARD_BOTTOM - cardY;
-                GraphicsPath cardPath;
-                UI::RoundedRect(cardPath, (float)cardX, (float)cardY, (float)cardW, (float)cardH, (float)UI::RADIUS);
-                SolidBrush cardBrush(UI::SURFACE);
-                graphics.FillPath(&cardBrush, &cardPath);
-                Pen cardPen(UI::BORDER);
-                graphics.DrawPath(&cardPen, &cardPath);
-            }
-
-            // 行标题 / 副标题字体
-            Font rowTitleFont(L"Microsoft YaHei UI", 11, FontStyleBold);
-            SolidBrush rowTitleBrush(UI::TEXT);
-            Font rowSubFont(L"Microsoft YaHei UI", 9, FontStyleRegular);
-            SolidBrush rowSubBrush(UI::TEXT_MUTED);
-
-            // ---- 大小 ----
-            graphics.DrawString(L"大小", -1, &rowTitleFont, PointF((float)(RIGHT_X + 14), (float)(ROW_SCALE_Y - 9)), &rowTitleBrush);
-            graphics.DrawString(L"缩放", -1, &rowSubFont, PointF((float)(RIGHT_X + 14), (float)(ROW_SCALE_Y + 7)), &rowSubBrush);
-            {
-                float fill = (g_crosshairScale - SCALE_MIN) / (SCALE_MAX - SCALE_MIN);
-                DrawSliderControl(graphics, CTRL_TRACK_X, ROW_SCALE_Y - 2, CTRL_TRACK_W, fill);
-                DrawResetIcon(graphics, CTRL_RESET_X, ROW_SCALE_Y - 7);   // 恢复 100%
-                DrawStepButton(graphics, 0, L"-");
-                DrawStepButton(graphics, 1, L"+");
-            }
-
-            // ---- 水平偏移 ----
-            graphics.DrawString(L"水平偏移", -1, &rowTitleFont, PointF((float)(RIGHT_X + 14), (float)(ROW_OFFX_Y - 9)), &rowTitleBrush);
-            {
-                float fill = (float)(g_offsetX - OFFSET_MIN) / (OFFSET_MAX - OFFSET_MIN);
-                DrawSliderControl(graphics, CTRL_TRACK_X, ROW_OFFX_Y - 2, CTRL_TRACK_W, fill);
-                DrawStepButton(graphics, 2, L"-");
-                DrawStepButton(graphics, 3, L"+");
-            }
-
-            // ---- 垂直偏移 ----
-            graphics.DrawString(L"垂直偏移", -1, &rowTitleFont, PointF((float)(RIGHT_X + 14), (float)(ROW_OFFY_Y - 9)), &rowTitleBrush);
-            {
-                float fill = (float)(g_offsetY - OFFSET_MIN) / (OFFSET_MAX - OFFSET_MIN);
-                DrawSliderControl(graphics, CTRL_TRACK_X, ROW_OFFY_Y - 2, CTRL_TRACK_W, fill);
-                DrawResetIcon(graphics, CTRL_RESET_X, ROW_OFFY_Y - 7);   // 同时归零 X/Y
-                DrawStepButton(graphics, 4, L"-");
-                DrawStepButton(graphics, 5, L"+");
-            }
-
-            // ---- 旋转 ----
-            graphics.DrawString(L"旋转", -1, &rowTitleFont, PointF((float)(RIGHT_X + 14), (float)(ROW_ROT_Y - 9)), &rowTitleBrush);
-            graphics.DrawString(L"度", -1, &rowSubFont, PointF((float)(RIGHT_X + 14), (float)(ROW_ROT_Y + 7)), &rowSubBrush);
-            {
-                float fill = (g_crosshairRotation - ROT_MIN) / (ROT_MAX - ROT_MIN);
-                DrawSliderControl(graphics, CTRL_TRACK_X, ROW_ROT_Y - 2, CTRL_TRACK_W, fill);
-                DrawResetIcon(graphics, CTRL_RESET_X, ROW_ROT_Y - 7);
-                DrawStepButton(graphics, 6, L"-");
-                DrawStepButton(graphics, 7, L"+");
-            }
-
-            // ---- 透明度 ----
-            graphics.DrawString(L"透明度", -1, &rowTitleFont, PointF((float)(RIGHT_X + 14), (float)(ROW_OPACITY_Y - 9)), &rowTitleBrush);
-            graphics.DrawString(L"%", -1, &rowSubFont, PointF((float)(RIGHT_X + 14), (float)(ROW_OPACITY_Y + 7)), &rowSubBrush);
-            {
-                float fill = (float)(g_crosshairOpacity - OPACITY_MIN) / (OPACITY_MAX - OPACITY_MIN);
-                DrawSliderControl(graphics, CTRL_TRACK_X, ROW_OPACITY_Y - 2, CTRL_TRACK_W, fill);
-                DrawStepButton(graphics, 8, L"-");
-                DrawStepButton(graphics, 9, L"+");
-            }
-
-            // ---- 层级（仅层级覆盖模式可编辑）----
-            {
-                bool dim = (g_blendMode != BLEND_LAYER);
-                SolidBrush layerTitle(dim ? Color(255, 120, 120, 120) : Color(255, 235, 235, 235));
-                graphics.DrawString(L"层级", -1, &rowTitleFont, PointF((float)(RIGHT_X + 14), (float)(ROW_LAYER_Y - 9)), &layerTitle);
-                float fill = (float)(g_crosshairLayer - LAYER_MIN) / (float)(LAYER_MAX - LAYER_MIN);
-                DrawSliderControl(graphics, CTRL_TRACK_X, ROW_LAYER_Y - 2, CTRL_TRACK_W, fill);
-                DrawStepButton(graphics, 10, L"-");
-                DrawStepButton(graphics, 11, L"+");
-            }
-
-            // 重叠模式 / 图层条 / 预设条
-            DrawBlendButtons(graphics);
-            DrawLayerBar(graphics);
-            DrawPresetBar(graphics);
-
-            const int separatorY = SEP_Y;
-            UI::SectionLabel(graphics, L"准心资源库", L"单击资源即可切换或添加图层", LIBRARY_X, separatorY - 24);
-            
-            // 绘制一体化Tab滑块切换（类似 HeroUI Pro 的 Bundles/Packs）
-            const int tabY = separatorY + 10;
-            const int tabHeight = 40;
-            const int tabPadding = 4;  // Tab容器内边距
-            
-            Font tabFont(L"Microsoft YaHei UI", 11, FontStyleRegular);
-            
-            // 计算每个Tab的宽度和位置
-            std::vector<int> tabWidths;
-            int totalTabWidth = 0;
-            for (size_t i = 0; i < g_tabGroups.size(); ++i) {
-                RectF measureRect;
-                graphics.MeasureString(g_tabGroups[i].c_str(), -1, &tabFont, PointF(0, 0), &measureRect);
-                int tabWidth = (int)measureRect.Width + 40;
-                tabWidths.push_back(tabWidth);
-                totalTabWidth += tabWidth;
-            }
-            
-            // 绘制整体Tab容器背景
-            float containerRadius = 6.0f;
-            int containerWidth = totalTabWidth + tabPadding * 2;
-            int containerX = LIBRARY_X;
-            RectF containerRect((float)containerX, (float)tabY, (float)containerWidth, (float)tabHeight);
-            
-            GraphicsPath containerPath;
-            containerPath.AddArc(containerRect.X, containerRect.Y, containerRadius, containerRadius, 180.0f, 90.0f);
-            containerPath.AddArc(containerRect.X + containerRect.Width - containerRadius, containerRect.Y, containerRadius, containerRadius, 270.0f, 90.0f);
-            containerPath.AddArc(containerRect.X + containerRect.Width - containerRadius, containerRect.Y + containerRect.Height - containerRadius, containerRadius, containerRadius, 0.0f, 90.0f);
-            containerPath.AddArc(containerRect.X, containerRect.Y + containerRect.Height - containerRadius, containerRadius, containerRadius, 90.0f, 90.0f);
-            containerPath.CloseFigure();
-            
-            // 容器背景：oklab(0 none none/.3) = 30%透明度的黑色
-            SolidBrush containerBrush(UI::SURFACE);
-            graphics.FillPath(&containerBrush, &containerPath);
-            
-            // 绘制容器描边：oklab(100% 0 5.96046e-8 / .05) = 5%透明度的白色
-            Pen containerBorderPen(UI::BORDER, 1.0f);
-            graphics.DrawPath(&containerBorderPen, &containerPath);
-            
-            // 绘制选中Tab的滑动背景高亮
-            // 确保索引有效
-            if (g_currentTabIndex >= 0 && g_currentTabIndex < tabWidths.size()) {
-            int sliderX = containerX + tabPadding;
-            for (int i = 0; i < g_currentTabIndex && i < tabWidths.size(); ++i) {
-                sliderX += tabWidths[i];
-            }
-            
-            float sliderRadius = 4.0f;
-            int sliderWidth = tabWidths[g_currentTabIndex];
-            RectF sliderRect((float)sliderX, (float)(tabY + tabPadding), (float)sliderWidth, (float)(tabHeight - tabPadding * 2));
-            
-            GraphicsPath sliderPath;
-            sliderPath.AddArc(sliderRect.X, sliderRect.Y, sliderRadius, sliderRadius, 180.0f, 90.0f);
-            sliderPath.AddArc(sliderRect.X + sliderRect.Width - sliderRadius, sliderRect.Y, sliderRadius, sliderRadius, 270.0f, 90.0f);
-            sliderPath.AddArc(sliderRect.X + sliderRect.Width - sliderRadius, sliderRect.Y + sliderRect.Height - sliderRadius, sliderRadius, sliderRadius, 0.0f, 90.0f);
-            sliderPath.AddArc(sliderRect.X, sliderRect.Y + sliderRect.Height - sliderRadius, sliderRadius, sliderRadius, 90.0f, 90.0f);
-            sliderPath.CloseFigure();
-            
-            // 滑块背景：深蓝灰色 hsl(240 5.26% 26.08%)
-            SolidBrush sliderBrush(UI::SURFACE_ALT);
-            graphics.FillPath(&sliderBrush, &sliderPath);
-            }
-            
-            // 绘制Tab文字
-            int tabX = containerX + tabPadding;
-            for (size_t i = 0; i < g_tabGroups.size(); ++i) {
-                RectF tabRect((float)tabX, (float)tabY, (float)tabWidths[i], (float)tabHeight);
-                
-                // Tab文字颜色 - 选中和未选中有不同颜色
-                Color textColor = (i == g_currentTabIndex) ? UI::ACCENT : UI::TEXT_MUTED;
-                SolidBrush textBrush(textColor);
-                StringFormat format;
-                format.SetAlignment(StringAlignmentCenter);
-                format.SetLineAlignment(StringAlignmentCenter);
-                graphics.DrawString(g_tabGroups[i].c_str(), -1, &tabFont, tabRect, &format, &textBrush);
-                
-                tabX += tabWidths[i];
-            }
-            
-            // 字体设置
-            HDC hdctemp = graphics.GetHDC();
-            HFONT hFont = CreateFont(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
-            HFONT hOldFont = (HFONT)SelectObject(hdctemp, hFont);
-            graphics.ReleaseHDC(hdctemp);
-            
-            // 准心网格从Tab标签下方开始
-            int groupY = tabY + tabHeight + 16;
-            int itemIndex = 0;
-            
-            // 获取当前Tab对应的组名
-            std::wstring currentGroup = g_currentTabIndex < g_tabGroups.size() ? g_tabGroups[g_currentTabIndex] : L"";
-            
-            for (size_t i = 0; i < g_crosshairs.size(); ++i) {
-                const auto& crosshair = g_crosshairs[i];
-                
-                // 只绘制当前Tab对应的准心
-                if (crosshair.group != currentGroup) {
-                    continue;
-                }
-                
-                // 计算位置
-                int row = itemIndex / ITEMS_PER_ROW;
-                int col = itemIndex % ITEMS_PER_ROW;
-                int x = LIBRARY_X + col * (ITEM_WIDTH + ITEM_GAP);
-                int y = groupY + row * (ITEM_HEIGHT + ITEM_GAP);
-                
-                // 创建圆角矩形路径
-                GraphicsPath itemPath;
-                int radius = 6;
-                itemPath.AddArc(x, y, radius, radius, 180, 90);
-                itemPath.AddArc(x + ITEM_WIDTH - radius, y, radius, radius, 270, 90);
-                itemPath.AddArc(x + ITEM_WIDTH - radius, y + ITEM_HEIGHT - radius, radius, radius, 0, 90);
-                itemPath.AddArc(x, y + ITEM_HEIGHT - radius, radius, radius, 90, 90);
-                itemPath.CloseFigure();
-                
-                // 绘制边框和选中状态（参考 HeroUI Pro 定价页面）
-                // 如果是自定义准心且鼠标悬停，不绘制默认边框（会在后面绘制红色边框）
-                bool isCustomHovered = (IsCustomCrosshair(i) && g_hoveredCrosshairIndex == i);
-                
-                if (i == g_currentIndex) {
-                    // 选中态：深色背景 rgba(255, 255, 255, 0.05)
-                    SolidBrush selectedBgBrush(UI::SURFACE_ALT);
-                    graphics.FillPath(&selectedBgBrush, &itemPath);
-                    
-                    // 选中态：紫色边框高亮（Most Popular 风格）rgba(168, 85, 247, 0.6)
-                    // 如果自定义准心悬停，不绘制紫色边框（会绘制红色边框）
-                    if (!isCustomHovered) {
-                    Pen selectedPen(UI::ACCENT, 1.5f);
-                    graphics.DrawPath(&selectedPen, &itemPath);
-                    }
-                } else {
-                    // 未选中态：深色半透明背景 rgba(255, 255, 255, 0.02)
-                    SolidBrush bgBrush(UI::SURFACE);
-                    graphics.FillPath(&bgBrush, &itemPath);
-                    
-                    // 未选中态：淡白色边框 rgba(255, 255, 255, 0.1)
-                    // 如果自定义准心悬停，不绘制白色边框（会绘制红色边框）
-                    if (!isCustomHovered) {
-                    Pen normalPen(UI::BORDER, 1.0f);
-                    graphics.DrawPath(&normalPen, &itemPath);
-                    }
-                }
-                
-                // 绘制准心图片（应用颜色）
-                Image* img = GetLibraryImage(crosshair.path);
-                if (img) {
-                    int imgW = img->GetWidth();
-                    int imgH = img->GetHeight();
-                    float scale = std::min((float)(ITEM_WIDTH - 24) / imgW, (float)(ITEM_HEIGHT - 44) / imgH);
-                    int drawW = (int)(imgW * scale);
-                    int drawH = (int)(imgH * scale);
-                    int imgX = x + (ITEM_WIDTH - drawW) / 2;
-                    int imgY = y + 12 + (ITEM_HEIGHT - 44 - drawH) / 2;
-                    
-                    // 如果是自定义准心，不应用颜色，直接绘制原图
-                    // 注意：这里使用全局索引 i，而不是 itemIndex
-                    if (!g_crosshairs[i].tintable) {
-                        graphics.DrawImage(img, imgX, imgY, drawW, drawH);
-                    } else {
-                    // 使用带颜色的绘制方法
-                    DrawColoredImage(graphics, img, imgX, imgY, drawW, drawH, 
-                        g_currentCrosshairColor);
-                    }
-                }
-                
-                
-                // 绘制名称
-                std::wstring shortName = crosshair.name;
-                if (shortName.length() > 10) {
-                    shortName.resize(9);
-                    shortName += L"...";
-                }
-                
-                // 名称文本 - 白色
-                Font nameFont(L"Microsoft YaHei UI", 9, FontStyleBold);
-                SolidBrush nameBrush(Color(255, 220, 220, 220));
-                RectF nameRect((float)x, (float)(y + ITEM_HEIGHT - 27), (float)ITEM_WIDTH, 20.0f);  // 向上移动2px
-                StringFormat format;
-                format.SetAlignment(StringAlignmentCenter);
-                format.SetLineAlignment(StringAlignmentCenter);
-                graphics.DrawString(shortName.c_str(), -1, &nameFont, nameRect, &format, &nameBrush);
-                
-                itemIndex++;
-            }
-            
-            // 注意：此处不再绘制上传按钮，已移除上传功能
-            
-            // 如果是"自定义"分组，在左下角绘制提示文字
-            if (currentGroup == L"自定义") {
-                Font hintFont(L"Microsoft YaHei UI", 9, FontStyleRegular);
-                SolidBrush hintBrush(Color(178, 150, 150, 150));  // 灰色文字，70%不透明度 (178/255 ≈ 0.7)
-                
-                std::wstring hintText = L"* 请将自定义准心图片放在resource文件夹";
-                RectF hintRect((float)LIBRARY_X, (float)(rc.bottom - 30), (float)RIGHT_W, 22.0f);
-                
-                StringFormat hintFormat;
-                hintFormat.SetAlignment(StringAlignmentNear);  // 左对齐
-                hintFormat.SetLineAlignment(StringAlignmentCenter);
-                
-                graphics.DrawString(hintText.c_str(), -1, &hintFont, hintRect, &hintFormat, &hintBrush);
-            }
-            
-            SelectObject(hdctemp, hOldFont);
-            DeleteObject(hFont);
-            
-            // 绘制黑色边框（覆盖系统边框）
-            Pen blackBorderPen(UI::BORDER, 1.0f);
-            graphics.DrawRectangle(&blackBorderPen, 0, 0, rc.right - 1, rc.bottom - 1);
-            
-            // 将内存DC的内容复制到屏幕DC - 完成双缓冲
-            BitBlt(hdc, 0, 0, rc.right, rc.bottom, hdcMem, 0, 0, SRCCOPY);
-            
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        
-        
-        case WM_ERASEBKGND: {
-            // 不擦除背景，避免闪烁（双缓冲会绘制所有内容）
-            return 1;
-        }
-        
-        case WM_CTLCOLOREDIT: {
-            // 数值输入框：深色背景 + 白色文字，融入整体风格
-            HDC hdcEdit = (HDC)wParam;
-            SetTextColor(hdcEdit, RGB(240, 243, 245));
-            SetBkColor(hdcEdit, RGB(30, 34, 37));
-            static HBRUSH hbrEdit = CreateSolidBrush(RGB(30, 34, 37));
-            return (LRESULT)hbrEdit;
-        }
-        
-        case WM_TIMER: {
-            // Switch动画已移除，不再处理 TIMER_SWITCH_ANIM
-            if (wParam == TIMER_RESET_ANIM) {
-                // 重置图标旋转动画更新
-                if (g_resetIconAnimating) {
-                    g_resetIconRotation += RESET_ROTATION_SPEED;
-                    
-                    // 完成一圈旋转（360度）
-                    if (g_resetIconRotation >= 360.0f) {
-                        g_resetIconRotation = 0.0f;
-                        g_resetIconAnimating = false;
-                        KillTimer(hwnd, TIMER_RESET_ANIM);
-                    }
-                    
-                    // 重绘窗口
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-            }
-            return 0;
-        }
-        
-        case WM_MOUSEMOVE: {
-            int xPos = LOWORD(lParam);
-            int yPos = HIWORD(lParam);
-            
-            // 获取窗口大小
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            
-            // 如果正在拖拽滑块
-            if (g_isDraggingScaleSlider) {
-                const int scaleSliderTrackWidth = CTRL_TRACK_W;
-                const int scaleSliderTrackX = CTRL_TRACK_X;
-                
-                // 计算新的缩放值
-                float newNormalizedPos = (float)(xPos - scaleSliderTrackX) / scaleSliderTrackWidth;
-                newNormalizedPos = std::max(0.0f, std::min(1.0f, newNormalizedPos));
-                g_crosshairScale = SCALE_MIN + newNormalizedPos * (SCALE_MAX - SCALE_MIN);
-                
-                SyncSelectedLayerFromGlobals();
-                RenderCrosshair();
-                UpdateEditControls();
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            
-            // 如果正在拖拽水平/垂直偏移滑块
-            if (g_isDraggingOffsetXSlider || g_isDraggingOffsetYSlider) {
-                const int offTrackW = OFF_TRACK_W;
-                float f = (float)(xPos - OFF_TRACK_X) / offTrackW;
-                f = std::max(0.0f, std::min(1.0f, f));
-                int val = (int)(OFFSET_MIN + f * (OFFSET_MAX - OFFSET_MIN));
-                if (g_isDraggingOffsetXSlider) g_offsetX = val;
-                if (g_isDraggingOffsetYSlider) g_offsetY = val;
-
-                SyncSelectedLayerFromGlobals();
-                RenderCrosshair();
-                UpdateEditControls();
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            
-            // 如果正在拖拽旋转滑块
-            if (g_isDraggingRotationSlider) {
-                float f = (float)(xPos - ROT_TRACK_X) / ROT_TRACK_W;
-                f = std::max(0.0f, std::min(1.0f, f));
-                g_crosshairRotation = ROT_MIN + f * (ROT_MAX - ROT_MIN);
-                SyncSelectedLayerFromGlobals();
-                RenderCrosshair();
-                UpdateEditControls();
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            
-            // 检测鼠标是否在关闭按钮上
-            const int closeButtonSize = 40;
-            const int closeButtonMargin = 8;
-            const int closeButtonX = rc.right - closeButtonMargin - closeButtonSize;
-            const int closeButtonY = 0;
-            
-            bool wasHover = g_bCloseButtonHover;
-            g_bCloseButtonHover = (xPos >= closeButtonX && xPos <= closeButtonX + closeButtonSize &&
-                                   yPos >= closeButtonY && yPos <= closeButtonY + closeButtonSize);
-            
-            // 如果悬停状态改变，重绘标题栏区域
-            if (wasHover != g_bCloseButtonHover) {
-                RECT titleRect = {0, 0, rc.right, TITLEBAR_HEIGHT};
-                InvalidateRect(hwnd, &titleRect, FALSE);
-            }
-            
-            // 检测鼠标是否在自定义准心卡片上
-            const int separatorY = SEP_Y;
-            const int tabY = separatorY + 10;
-            const int tabHeight = 40;
-            int groupY = tabY + tabHeight + 16;
-            
-            std::wstring currentGroup = g_currentTabIndex < g_tabGroups.size() ? g_tabGroups[g_currentTabIndex] : L"";
-            int itemIndex = 0;
-            int newHoveredIndex = -1;
-            
-            for (size_t i = 0; i < g_crosshairs.size(); ++i) {
-                const auto& crosshair = g_crosshairs[i];
-                if (crosshair.group != currentGroup) continue;
-                
-                int row = itemIndex / ITEMS_PER_ROW;
-                int col = itemIndex % ITEMS_PER_ROW;
-                int x = LIBRARY_X + col * (ITEM_WIDTH + ITEM_GAP);
-                int y = groupY + row * (ITEM_HEIGHT + ITEM_GAP);
-                
-                // 检查是否在准心卡片上
-                if (xPos >= x && xPos <= x + ITEM_WIDTH &&
-                    yPos >= y && yPos <= y + ITEM_HEIGHT) {
-                    // 如果是自定义准心，设置悬停状态
-                    if (IsCustomCrosshair(i)) {
-                        newHoveredIndex = i;
-                    }
-                    break;
-                }
-                itemIndex++;
-            }
-            
-            // 检查悬停状态是否改变
-            if (g_hoveredCrosshairIndex != newHoveredIndex) {
-                g_hoveredCrosshairIndex = newHoveredIndex;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            
-            // 跟踪鼠标离开事件
-            TRACKMOUSEEVENT tme = {0};
-            tme.cbSize = sizeof(TRACKMOUSEEVENT);
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hwnd;
-            TrackMouseEvent(&tme);
-
-            // ± 微调按钮悬停检测
-            {
-                int newHover = -1;
-                RECT rcBtn;
-                for (int id = 0; id < 12; ++id) {
-                    GetStepBtnRect(id, &rcBtn);
-                    if (xPos >= rcBtn.left && xPos <= rcBtn.right &&
-                        yPos >= rcBtn.top && yPos <= rcBtn.bottom) {
-                        newHover = id;
-                        break;
-                    }
-                }
-                if (newHover != g_hoverStep) {
-                    RECT oldRc, newRc;
-                    if (g_hoverStep >= 0) { GetStepBtnRect(g_hoverStep, &oldRc); InvalidateRect(hwnd, &oldRc, FALSE); }
-                    if (newHover >= 0)    { GetStepBtnRect(newHover, &newRc);    InvalidateRect(hwnd, &newRc, FALSE); }
-                    g_hoverStep = newHover;
-                }
-            }
-
-            // 重叠模式按钮悬停检测
-            {
-                int newHover = -1;
-                RECT rcB;
-                for (int id = 0; id < 2; ++id) {
-                    int bx = (id == 0) ? BLEND_BTN_X0 : BLEND_BTN_X1;
-                    rcB.left = bx; rcB.top = BLEND_BTN_Y;
-                    rcB.right = bx + BLEND_BTN_W; rcB.bottom = BLEND_BTN_Y + BLEND_BTN_H;
-                    if (xPos >= rcB.left && xPos <= rcB.right && yPos >= rcB.top && yPos <= rcB.bottom) {
-                        newHover = id; break;
-                    }
-                }
-                if (newHover != g_hoverBlend) { g_hoverBlend = newHover; InvalidateRect(hwnd, nullptr, FALSE); }
-            }
-
-            // 图层卡片 / 添加按钮悬停检测
-            {
-                int newHover = -1;
-                RECT rc;
-                for (int i = 0; i < (int)g_layers.size(); ++i) {
-                    GetLayerCardRect(i, &rc);
-                    if (xPos >= rc.left && xPos <= rc.right && yPos >= rc.top && yPos <= rc.bottom) { newHover = i; break; }
-                }
-                bool addHover = false;
-                if (newHover == -1) {
-                    RECT ar; GetLayerAddRect(&ar);
-                    if (xPos >= ar.left && xPos <= ar.right && yPos >= ar.top && yPos <= ar.bottom) addHover = true;
-                }
-                if (addHover != g_hoverAddLayer || newHover != g_hoverLayer) {
-                    g_hoverLayer = newHover; g_hoverAddLayer = addHover;
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-            }
-
-            // 预设按钮悬停检测
-            {
-                int newHover = -1;
-                RECT rcB;
-                for (int id = 0; id < 4; ++id) {
-                    GetPresetBtnRect(id, &rcB);
-                    if (xPos >= rcB.left && xPos <= rcB.right && yPos >= rcB.top && yPos <= rcB.bottom) { newHover = id; break; }
-                }
-                if (newHover != g_hoverPresetBtn) { g_hoverPresetBtn = newHover; InvalidateRect(hwnd, nullptr, FALSE); }
-            }
-
-            return 0;
-        }
-        
-        case WM_MOUSELEAVE: {
-            // 鼠标离开窗口，取消悬停状态
-            bool needRedraw = false;
-            
-            if (g_hoverStep != -1) {
-                g_hoverStep = -1;
-                needRedraw = true;
-            }
-            
-            if (g_hoverBlend != -1) { g_hoverBlend = -1; needRedraw = true; }
-            if (g_hoverLayer != -1) { g_hoverLayer = -1; needRedraw = true; }
-            if (g_hoverAddLayer)    { g_hoverAddLayer = false; needRedraw = true; }
-            if (g_hoverPresetBtn != -1) { g_hoverPresetBtn = -1; needRedraw = true; }
-            
-            if (g_bCloseButtonHover) {
-                g_bCloseButtonHover = false;
-                needRedraw = true;
-            }
-            
-            if (g_hoveredCrosshairIndex != -1) {
-                g_hoveredCrosshairIndex = -1;
-                needRedraw = true;
-            }
-            
-            
-            if (needRedraw) {
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            
-            return 0;
-        }
-        
-        case WM_LBUTTONDOWN: {
-            int xPos = LOWORD(lParam);
-            int yPos = HIWORD(lParam);
-            
-            // 获取窗口大小
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            
-            // 检测是否点击了关闭按钮
-            const int closeButtonSize = 40;
-            const int closeButtonMargin = 8;  // 关闭按钮专用较小边距
-            const int closeButtonX = rc.right - closeButtonMargin - closeButtonSize;
-            const int closeButtonY = 0;
-            
-            if (xPos >= closeButtonX && xPos <= closeButtonX + closeButtonSize &&
-                yPos >= closeButtonY && yPos <= closeButtonY + closeButtonSize) {
-                // 点击了关闭按钮
-                HidePreviewWindow();
-                return 0;
-            }
-            
-            // 检测是否点击了Tab标签（一体化滑块）
-            const int separatorY = SEP_Y;
-            const int tabY = separatorY + 10;
-            const int tabHeight = 40;
-            const int tabPadding = 4;
-            int tabX = MARGIN + tabPadding;
-            
-            Font tabFont(L"Microsoft YaHei UI", 11, FontStyleRegular);
-            Graphics graphics(GetDC(hwnd));
-            
-            // 计算Tab容器宽度
-            int totalTabWidth = 0;
-            for (size_t i = 0; i < g_tabGroups.size(); ++i) {
-                RectF measureRect;
-                graphics.MeasureString(g_tabGroups[i].c_str(), -1, &tabFont, PointF(0, 0), &measureRect);
-                totalTabWidth += (int)measureRect.Width + 40;
-            }
-            int containerWidth = totalTabWidth + tabPadding * 2;
-            int containerX = LIBRARY_X;
-            
-            for (size_t i = 0; i < g_tabGroups.size(); ++i) {
-                RectF measureRect;
-                graphics.MeasureString(g_tabGroups[i].c_str(), -1, &tabFont, PointF(0, 0), &measureRect);
-                int tabWidth = (int)measureRect.Width + 40;
-                
-                if (xPos >= tabX && xPos <= tabX + tabWidth &&
-                    yPos >= tabY && yPos <= tabY + tabHeight) {
-                    // 切换Tab
-                    g_currentTabIndex = i;
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                
-                tabX += tabWidth;  // 一体化布局，无间距
-            }
-            
-            // 检测是否点击了Switch滑块（右侧）
-            const int switchWidth = 50;   // 与绘制时一致
-            const int switchHeight = 26;  // 与绘制时一致
-            const int switchX = rc.right - MARGIN - switchWidth;  // 右对齐
-            const int switchY = TITLEBAR_HEIGHT + 10;  // 与绘制时一致
-            
-            if (xPos >= switchX && xPos <= switchX + switchWidth &&
-                yPos >= switchY && yPos <= switchY + switchHeight) {
-                // 切换准心显示/隐藏
-                SendMessage(g_hwndCrosshair, WM_COMMAND, IDM_TOGGLE, 0);
-                
-                // 直接刷新显示（无动画）
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            
-            // 检测是否点击了颜色圆形 - 一行显示
-            const int COLOR_SIZE = 26;
-            const int COLOR_SPACING = 12;
-            int colorStartX = RIGHT_X + 188;
-            int colorStartY = TITLEBAR_HEIGHT + 62;
-            
-            for (size_t i = 0; i < g_colors.size(); ++i) {
-                int colorX = colorStartX + i * (COLOR_SIZE + COLOR_SPACING);
-                int colorY = colorStartY;
-                
-                // 计算圆心
-                int centerX = colorX + COLOR_SIZE / 2;
-                int centerY = colorY + COLOR_SIZE / 2;
-                
-                // 计算点击点与圆心的距离
-                int dx = xPos - centerX;
-                int dy = yPos - centerY;
-                int distanceSquared = dx * dx + dy * dy;
-                int radiusSquared = (COLOR_SIZE / 2) * (COLOR_SIZE / 2);
-                
-                // 如果在圆内
-                if (distanceSquared <= radiusSquared) {
-                    // 如果是自定义准心，不应用颜色配置
-                    if (g_currentIndex < 0 || g_currentIndex >= (int)g_crosshairs.size() ||
-                        !g_crosshairs[g_currentIndex].tintable) {
-                        return 0;  // 忽略颜色选择
-                    }
-                    
-                    // 选中这个颜色
-                    SelectCurrentCrosshairColor((int)i, g_colors[i].color);
-                    // 立即刷新预览窗口显示新颜色
-                    InvalidateRect(hwnd, nullptr, TRUE);
-                    UpdateWindow(hwnd);
-                    return 0;
-                }
-            }
-            
-            // 检测是否点击了重置图标（大小行）
-            const int resetIconSize = 14;  // 与 DrawResetIcon 尺寸一致
-            const int resetIconX = CTRL_RESET_X;
-            const int resetIconY = ROW_SCALE_Y - 7;
-            
-            // 检测点击区域（包含一定的触摸余量）
-            if (xPos >= resetIconX - 4 && xPos <= resetIconX + resetIconSize + 4 &&
-                yPos >= resetIconY - 4 && yPos <= resetIconY + resetIconSize + 4) {
-                // 重置缩放为100%
-                g_crosshairScale = 1.0f;
-                AdjustCrosshairScale(0);  // 触发更新
-                
-                // 启动旋转动画
-                g_resetIconRotation = 0.0f;
-                g_resetIconAnimating = true;
-                SetTimer(hwnd, TIMER_RESET_ANIM, 16, nullptr);  // ~60fps
-                
-                return 0;
-            }
-            
-            // 检测是否点击了缩放滑块
-            const int scaleSliderTrackHeight = 4;
-            const int scaleSliderTrackY = ROW_SCALE_Y - 2;
-            const int scaleThumbSize = 16;
-            int scaleThumbY = scaleSliderTrackY + scaleSliderTrackHeight / 2 - scaleThumbSize / 2;
-            
-            // 计算当前滑块位置
-            float scaleNormalizedPos = (g_crosshairScale - SCALE_MIN) / (SCALE_MAX - SCALE_MIN);
-            int scaleThumbX = CTRL_TRACK_X + (int)(scaleNormalizedPos * CTRL_TRACK_W);
-            
-            // 检测是否点击滑块（圆形区域）
-            int scaleThumbCenterX = scaleThumbX;
-            int scaleThumbCenterY = scaleThumbY + scaleThumbSize / 2;
-            int scaleDx = xPos - scaleThumbCenterX;
-            int scaleDy = yPos - scaleThumbCenterY;
-            
-            if (scaleDx * scaleDx + scaleDy * scaleDy <= (scaleThumbSize / 2) * (scaleThumbSize / 2)) {
-                // 开始拖拽滑块
-                g_isDraggingScaleSlider = true;
-                SetCapture(hwnd);  // 捕获鼠标
-                return 0;
-            }
-            
-            // 检测是否点击轨道（直接跳转）
-            if (xPos >= CTRL_TRACK_X && xPos <= CTRL_TRACK_X + CTRL_TRACK_W &&
-                yPos >= scaleSliderTrackY - 10 && yPos <= scaleSliderTrackY + scaleSliderTrackHeight + 10) {
-                // 点击轨道，直接跳转到该位置
-                float newScaleNormalizedPos = (float)(xPos - CTRL_TRACK_X) / CTRL_TRACK_W;
-                newScaleNormalizedPos = std::max(0.0f, std::min(1.0f, newScaleNormalizedPos));
-                g_crosshairScale = SCALE_MIN + newScaleNormalizedPos * (SCALE_MAX - SCALE_MIN);
-                AdjustCrosshairScale(0);  // 触发更新
-                g_isDraggingScaleSlider = true;
-                SetCapture(hwnd);
-                return 0;
-            }
-            
-            // 检测是否点击了偏移滑块（圆形滑块或轨道）
-            {
-                const int thumbSize = 16;
-                const int trackH = 4;
-                int offXThumbX = OFF_TRACK_X + (int)(((float)(g_offsetX - OFFSET_MIN) / (OFFSET_MAX - OFFSET_MIN)) * OFF_TRACK_W);
-                int offYThumbX = OFF_TRACK_X + (int)(((float)(g_offsetY - OFFSET_MIN) / (OFFSET_MAX - OFFSET_MIN)) * OFF_TRACK_W);
-                int offXThumbCY = (ROW_OFFX_Y - 2) + trackH / 2;
-                int offYThumbCY = (ROW_OFFY_Y - 2) + trackH / 2;
-                
-                bool hitOffX = ((xPos - offXThumbX) * (xPos - offXThumbX) + (yPos - offXThumbCY) * (yPos - offXThumbCY) <= (thumbSize / 2) * (thumbSize / 2))
-                    || (xPos >= OFF_TRACK_X && xPos <= OFF_TRACK_X + OFF_TRACK_W && yPos >= (ROW_OFFX_Y - 2) - 10 && yPos <= (ROW_OFFX_Y - 2) + trackH + 10);
-                bool hitOffY = ((xPos - offYThumbX) * (xPos - offYThumbX) + (yPos - offYThumbCY) * (yPos - offYThumbCY) <= (thumbSize / 2) * (thumbSize / 2))
-                    || (xPos >= OFF_TRACK_X && xPos <= OFF_TRACK_X + OFF_TRACK_W && yPos >= (ROW_OFFY_Y - 2) - 10 && yPos <= (ROW_OFFY_Y - 2) + trackH + 10);
-                
-                if (hitOffX || hitOffY) {
-                    if (hitOffX) g_isDraggingOffsetXSlider = true;
-                    if (hitOffY) g_isDraggingOffsetYSlider = true;
-                    SetCapture(hwnd);
-                    return 0;
-                }
-                
-                // 检测是否点击了偏移重置图标（同时归零 X/Y）
-                const int resetIconSize = 14;
-                if (xPos >= CTRL_RESET_X - 4 && xPos <= CTRL_RESET_X + resetIconSize + 4 &&
-                    yPos >= (ROW_OFFY_Y - 7) - 4 && yPos <= (ROW_OFFY_Y - 7) + resetIconSize + 4) {
-                    g_offsetX = 0;
-                    g_offsetY = 0;
-                    ApplyOffset(0, 0);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    SaveConfig();
-                    return 0;
-                }
-                
-                // 检测是否点击了旋转重置图标
-                if (xPos >= CTRL_RESET_X - 4 && xPos <= CTRL_RESET_X + 14 + 4 &&
-                    yPos >= (ROW_ROT_Y - 7) - 4 && yPos <= (ROW_ROT_Y - 7) + 14 + 4) {
-                    ApplyRotation(0.0f);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                
-                // 检测是否点击了旋转滑块（圆形滑块或轨道）
-                {
-                    const int thumbSize = 16;
-                    const int trackH = 4;
-                    int rotThumbX = ROT_TRACK_X + (int)(((g_crosshairRotation - ROT_MIN) / (ROT_MAX - ROT_MIN)) * ROT_TRACK_W);
-                    int rotThumbCY = ROT_TRACK_Y + trackH / 2;
-                    bool hitRot = ((xPos - rotThumbX) * (xPos - rotThumbX) + (yPos - rotThumbCY) * (yPos - rotThumbCY) <= (thumbSize / 2) * (thumbSize / 2))
-                        || (xPos >= ROT_TRACK_X && xPos <= ROT_TRACK_X + ROT_TRACK_W && yPos >= ROT_TRACK_Y - 10 && yPos <= ROT_TRACK_Y + trackH + 10);
-                    if (hitRot) {
-                        g_isDraggingRotationSlider = true;
-                        SetCapture(hwnd);
-                        return 0;
-                    }
-                }
-            }
-
-            // 检测是否点击了参数行的 ± 微调按钮
-            {
-                RECT rcBtn;
-                for (int id = 0; id < 12; ++id) {
-                    GetStepBtnRect(id, &rcBtn);
-                    if (xPos >= rcBtn.left && xPos <= rcBtn.right &&
-                        yPos >= rcBtn.top && yPos <= rcBtn.bottom) {
-                        g_pressStep = id;
-                        if (id == 0)      ApplyScale(g_crosshairScale - STEP_SCALE_FINE);
-                        else if (id == 1) ApplyScale(g_crosshairScale + STEP_SCALE_FINE);
-                        else if (id == 2) ApplyOffset(g_offsetX - STEP_OFFSET, g_offsetY);
-                        else if (id == 3) ApplyOffset(g_offsetX + STEP_OFFSET, g_offsetY);
-                        else if (id == 4) ApplyOffset(g_offsetX, g_offsetY - STEP_OFFSET);
-                        else if (id == 5) ApplyOffset(g_offsetX, g_offsetY + STEP_OFFSET);
-                        else if (id == 6) ApplyRotation(g_crosshairRotation - STEP_ROT_FINE);
-                        else if (id == 7) ApplyRotation(g_crosshairRotation + STEP_ROT_FINE);
-                        else if (id == 8) ApplyOpacity(g_crosshairOpacity - STEP_OPACITY);
-                        else if (id == 9) ApplyOpacity(g_crosshairOpacity + STEP_OPACITY);
-                        else if (id == 10) ApplyLayer(g_crosshairLayer - STEP_LAYER);
-                        else if (id == 11) ApplyLayer(g_crosshairLayer + STEP_LAYER);
-                        InvalidateRect(hwnd, &rcBtn, FALSE);
-                        return 0;
-                    }
-                }
-            }
-
-            // 检测是否点击了重叠模式按钮（自然融合 / 层级覆盖）
-            {
-                RECT rcB0 = { BLEND_BTN_X0, BLEND_BTN_Y, BLEND_BTN_X0 + BLEND_BTN_W, BLEND_BTN_Y + BLEND_BTN_H };
-                RECT rcB1 = { BLEND_BTN_X1, BLEND_BTN_Y, BLEND_BTN_X1 + BLEND_BTN_W, BLEND_BTN_Y + BLEND_BTN_H };
-                if (xPos >= rcB0.left && xPos <= rcB0.right && yPos >= rcB0.top && yPos <= rcB0.bottom) {
-                    g_pressBlend = 0;
-                    g_blendMode = BLEND_NATURAL;
-                    RenderCrosshair(); SaveConfig();
-                    SyncGlobalsFromSelectedLayer(); UpdateEditControls();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (xPos >= rcB1.left && xPos <= rcB1.right && yPos >= rcB1.top && yPos <= rcB1.bottom) {
-                    g_pressBlend = 1;
-                    g_blendMode = BLEND_LAYER;
-                    RenderCrosshair(); SaveConfig();
-                    SyncGlobalsFromSelectedLayer(); UpdateEditControls();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-            }
-
-            // 检测是否点击了图层条中的卡片 / “+”添加按钮
-            {
-                int n = (int)g_layers.size();
-                for (int i = 0; i < n; ++i) {
-                    RECT rcCard = { 0, 0, 0, 0 };
-                    GetLayerCardRect(i, &rcCard);
-                    if (xPos >= rcCard.left && xPos <= rcCard.right && yPos >= rcCard.top && yPos <= rcCard.bottom) {
-                        // 删除按钮（右上角 x）
-                        RECT rcDel = { rcCard.right - 28, rcCard.top, rcCard.right, rcCard.top + 28 };
-                        if (xPos >= rcDel.left && xPos <= rcDel.right && yPos >= rcDel.top && yPos <= rcDel.bottom) {
-                            g_pressLayerDelete = i;
-                            RemoveLayerAt(i);
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        }
-                        // 显隐切换（底部左侧 ON/OFF）
-                        RECT rcVis = { rcCard.left, rcCard.bottom - 22, rcCard.left + 34, rcCard.bottom - 2 };
-                        if (xPos >= rcVis.left && xPos <= rcVis.right && yPos >= rcVis.top && yPos <= rcVis.bottom) {
-                            g_layers[i].visible = !g_layers[i].visible;
-                            RenderCrosshair();
-                            SaveConfig();
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        }
-                        // 选中该图层
-                        g_selectedLayer = i;
-                        SyncGlobalsFromSelectedLayer();
-                        UpdateEditControls();
-                        RenderCrosshair();
-                        SaveConfig();
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
-                    }
-                }
-                // “+”添加按钮：把当前选中的资源库准心再加一层
-                RECT rcAdd = { 0, 0, 0, 0 };
-                GetLayerAddRect(&rcAdd);
-                if (xPos >= rcAdd.left && xPos <= rcAdd.right && yPos >= rcAdd.top && yPos <= rcAdd.bottom) {
-                    g_pressAddLayer = 0;
-                    AddLayerFromResource(g_selectedLibraryIndex);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-            }
-
-            // 检测是否点击了预设工具条按钮（0保存/1加载/2重命名/3删除）
-            {
-                for (int id = 0; id < 4; ++id) {
-                    RECT rcP = { 0, 0, 0, 0 };
-                    GetPresetBtnRect(id, &rcP);
-                    if (xPos >= rcP.left && xPos <= rcP.right && yPos >= rcP.top && yPos <= rcP.bottom) {
-                        g_pressPresetBtn = id;
-                        HandlePresetButton(id);
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
-                    }
-                }
-            }
-            
-            // 检测点击了哪个准心
-            int groupY = tabY + tabHeight + 16;
-            int itemIndex = 0;
-            
-            // 获取当前Tab对应的组名
-            std::wstring currentGroup = g_currentTabIndex < g_tabGroups.size() ? g_tabGroups[g_currentTabIndex] : L"";
-            
-            for (size_t i = 0; i < g_crosshairs.size(); ++i) {
-                const auto& crosshair = g_crosshairs[i];
-                
-                // 只检测当前Tab对应的准心
-                if (crosshair.group != currentGroup) {
-                    continue;
-                }
-                
-                int row = itemIndex / ITEMS_PER_ROW;
-                int col = itemIndex % ITEMS_PER_ROW;
-                int x = LIBRARY_X + col * (ITEM_WIDTH + ITEM_GAP);
-                int y = groupY + row * (ITEM_HEIGHT + ITEM_GAP);
-                
-                if (xPos >= x && xPos <= x + ITEM_WIDTH &&
-                    yPos >= y && yPos <= y + ITEM_HEIGHT) {
-                    // 单次点击：把该准心作为新图层加入
-                    g_selectedLibraryIndex = (int)i;
-                    SendMessage(g_hwndCrosshair, WM_PREVIEW_SELECT, i, 0);
-                    return 0;
-                }
-                
-                itemIndex++;
-            }
-            
-            
-            return 0;
-        }
-        
-        case WM_RBUTTONDOWN: {
-            // 右键点击：如果是自定义准心，显示删除菜单
-            int xPos = LOWORD(lParam);
-            int yPos = HIWORD(lParam);
-            
-            // 获取窗口大小
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            
-            // 检测点击了哪个准心
-            const int separatorY = SEP_Y;
-            const int tabY = separatorY + 10;
-            const int tabHeight = 40;
-            int groupY = tabY + tabHeight + 16;
-            int itemIndex = 0;
-            
-            // 获取当前Tab对应的组名
-            std::wstring currentGroup = g_currentTabIndex < g_tabGroups.size() ? g_tabGroups[g_currentTabIndex] : L"";
-            
-            for (size_t i = 0; i < g_crosshairs.size(); ++i) {
-                const auto& crosshair = g_crosshairs[i];
-                
-                // 只检测当前Tab对应的准心
-                if (crosshair.group != currentGroup) {
-                    continue;
-                }
-                
-                int row = itemIndex / ITEMS_PER_ROW;
-                int col = itemIndex % ITEMS_PER_ROW;
-                int x = LIBRARY_X + col * (ITEM_WIDTH + ITEM_GAP);
-                int y = groupY + row * (ITEM_HEIGHT + ITEM_GAP);
-                
-                if (xPos >= x && xPos <= x + ITEM_WIDTH &&
-                    yPos >= y && yPos <= y + ITEM_HEIGHT) {
-                    // 右键点击自定义准心时显示删除菜单
-                    if (IsCustomCrosshair(i)) {
-                        g_rightClickedCrosshairIndex = i;
-                        
-                        // 显示自定义暗色菜单
-                        POINT pt = {xPos, yPos};
-                        ClientToScreen(hwnd, &pt);
-                        ShowDeleteMenu(hwnd, pt.x, pt.y);
-                        return 0;
-                    }
-                }
-                
-                itemIndex++;
-            }
-            
-            return 0;
-        }
-        
-        case WM_LBUTTONUP: {
-            // 释放鼠标按键，结束拖拽
-            if (g_isDraggingScaleSlider || g_isDraggingOffsetXSlider || g_isDraggingOffsetYSlider || g_isDraggingRotationSlider) {
-                g_isDraggingScaleSlider = false;
-                g_isDraggingOffsetXSlider = false;
-                g_isDraggingOffsetYSlider = false;
-                g_isDraggingRotationSlider = false;
-                ReleaseCapture();  // 释放鼠标捕获
-                SaveConfig();  // 拖拽结束后保存配置
-            }
-            // 清除 ± 微调按钮的按下状态
-            if (g_pressStep != -1) {
-                RECT rcBtn;
-                GetStepBtnRect(g_pressStep, &rcBtn);
-                g_pressStep = -1;
-                InvalidateRect(hwnd, &rcBtn, FALSE);
-            }
-            // 清除其它按钮的按下状态
-            if (g_pressBlend != -1) { g_pressBlend = -1; InvalidateRect(hwnd, nullptr, FALSE); }
-            if (g_pressLayerDelete != -1) { g_pressLayerDelete = -1; InvalidateRect(hwnd, nullptr, FALSE); }
-            if (g_pressAddLayer != -1) { g_pressAddLayer = -1; InvalidateRect(hwnd, nullptr, FALSE); }
-            if (g_pressPresetBtn != -1) { g_pressPresetBtn = -1; InvalidateRect(hwnd, nullptr, FALSE); }
-            return 0;
-        }
-        
-        case WM_NCHITTEST: {
-            // 允许通过标题栏拖动窗口
-            LRESULT hit = DefWindowProc(hwnd, msg, wParam, lParam);
-            if (hit == HTCLIENT) {
-                POINT pt = {LOWORD(lParam), HIWORD(lParam)};
-                ScreenToClient(hwnd, &pt);
-                
-                // 如果点击在标题栏区域（不包括关闭按钮）
-                RECT rc;
-                GetClientRect(hwnd, &rc);
-                const int closeButtonSize = 40;
-                const int closeButtonMargin = 8;  // 关闭按钮专用较小边距
-                const int closeButtonX = rc.right - closeButtonMargin - closeButtonSize;
-                
-                if (pt.y >= 0 && pt.y <= TITLEBAR_HEIGHT && 
-                    !(pt.x >= closeButtonX && pt.x <= closeButtonX + closeButtonSize)) {
-                    return HTCAPTION;  // 可拖动
-                }
-            }
-            return hit;
-        }
-        
-        case WM_KEYDOWN: {
-            if (wParam == VK_RETURN) {
-                HWND f = GetFocus();
-                if (f == g_hEditScale || f == g_hEditOffsetX || f == g_hEditOffsetY ||
-                    f == g_hEditRotation || f == g_hEditOpacity || f == g_hEditLayer) {
-                    SetFocus(hwnd);  // 转移焦点，触发 EN_KILLFOCUS 以应用数值
-                    return 0;
-                }
-            }
-            break;
-        }
-        
-        case WM_COMMAND: {
-            int wmId = LOWORD(wParam);
-            int wmEvent = HIWORD(wParam);
-            
-            // 处理数值输入框的更改/失焦
-            if (wmEvent == EN_CHANGE || wmEvent == EN_KILLFOCUS) {
-                // 防止 UpdateEditControls 内 SetWindowText 触发的 EN_CHANGE 造成递归
-                if (g_bUpdatingEdits) return 0;
-                HWND from = (HWND)lParam;
-                wchar_t buf[64];
-                bool applyEdit = (wmEvent == EN_KILLFOCUS);
-                if (wmEvent == EN_CHANGE && GetWindowText(from, buf, 64) > 0) {
-                    bool hasDigit = false;
-                    for (wchar_t* p = buf; *p; ++p) if (iswdigit(*p)) { hasDigit = true; break; }
-                    if (hasDigit) applyEdit = true;
-                }
-                // 预设名称输入框：直接保存文本，不做数值解析
-                if (from == g_hEditPresetName) {
-                    wchar_t nbuf[256];
-                    if (GetWindowText(from, nbuf, 256) > 0) g_currentPresetName = nbuf;
-                    return 0;
-                }
-                if (applyEdit && GetWindowText(from, buf, 64) > 0) {
-                    if (from == g_hEditScale) {
-                        ApplyScale((float)_wtof(buf) / 100.0f);
-                    } else if (from == g_hEditOffsetX) {
-                        ApplyOffset(_wtoi(buf), g_offsetY);
-                    } else if (from == g_hEditOffsetY) {
-                        ApplyOffset(g_offsetX, _wtoi(buf));
-                    } else if (from == g_hEditRotation) {
-                        ApplyRotation((float)_wtof(buf));
-                    } else if (from == g_hEditOpacity) {
-                        ApplyOpacity(_wtoi(buf));
-                    } else if (from == g_hEditLayer) {
-                        ApplyLayer(_wtoi(buf));
-                    }
-                }
-                if (wmEvent == EN_KILLFOCUS) UpdateEditControls();
-                return 0;
-            }
-            
-            if (wmId == IDM_DELETE_CROSSHAIR) {
-                // 删除右键点击的准心
-                if (g_rightClickedCrosshairIndex >= 0 && g_rightClickedCrosshairIndex < g_crosshairs.size()) {
-                    DeleteCustomCrosshair(g_rightClickedCrosshairIndex);
-                    g_rightClickedCrosshairIndex = -1;
-                }
-                return 0;
-            }
-            
-            return DefWindowProc(hwnd, msg, wParam, lParam);
-        }
-        
-        case WM_CLOSE:
-            HidePreviewWindow();
-            return 0;
-            
-        case WM_DESTROY:
-            // Switch动画已移除，不再需要清理定时器
-            return 0;
-    }
-    
-    return DefWindowProc(hwnd, msg, wParam, lParam);
-}
-
-// 创建预览窗口
+// Legacy auxiliary window message handling.
+// Construct the main editor and its native numeric edit controls.
 void CreatePreviewWindow() {
     if (g_hwndPreview) return;
     
@@ -6474,19 +5278,18 @@ void CreatePreviewWindow() {
         nullptr
     );
 
-    // 设置圆角与外观
     if (g_hwndPreview) {
         DragAcceptFiles(g_hwndPreview, TRUE);
         SendMessage(g_hwndPreview, WM_SETICON, ICON_BIG, (LPARAM)g_hAppIcon);
         SendMessage(g_hwndPreview, WM_SETICON, ICON_SMALL, (LPARAM)g_hAppIconSmall);
         BOOL darkMode = UI::IsLightTheme() ? FALSE : TRUE;
         DwmSetWindowAttribute(g_hwndPreview, 20, &darkMode, sizeof(darkMode));
-        // 设置窗口圆角（Windows 11）
-        int corner = 2;  // DWMWCP_ROUND
+        int corner = 2;
         DwmSetWindowAttribute(g_hwndPreview, 33, &corner, sizeof(corner));
     }
     
-    // 创建数值输入框（精确设定大小/偏移/旋转）
+    // Native edits remain separate children so keyboard entry and IME behavior
+    // follow standard Windows conventions.
     if (g_hwndPreview) {
         DWORD editStyle = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_CENTER | ES_AUTOHSCROLL;
         g_hEditScale = CreateWindowEx(0, L"EDIT", L"", editStyle,
@@ -6529,9 +5332,9 @@ void CreatePreviewWindow() {
     }
 }
 
-// 把当前数值同步到设置窗口的输入框（跳过正在编辑的框）
+// Synchronize non-focused edit fields without interrupting active text entry.
 void UpdateEditControls() {
-    g_bUpdatingEdits = true;  // 进入批量更新，屏蔽 EN_CHANGE 递归
+    g_bUpdatingEdits = true;
     wchar_t buf[32];
     HWND focus = GetFocus();
     if (g_hEditScale && g_hEditScale != focus) {
@@ -6572,15 +5375,14 @@ void UpdateEditControls() {
     g_bUpdatingEdits = false;
 }
 
-// 显示预览窗口
+// Restore the main editor from either a hidden or minimized state.
 void ShowPreviewWindow() {
     if (!g_hwndPreview) {
         CreatePreviewWindow();
     }
     if (g_hwndPreview) {
         ShowWindow(g_hwndPreview, IsIconic(g_hwndPreview) ? SW_RESTORE : SW_SHOW);
-        // 用 SetWindowPos + SWP_SHOWWINDOW 强制显示，
-        // 避免进程首次 ShowWindow 被 STARTUPINFO 的 nCmdShow 覆盖而导致窗口不可见
+        // SWP_SHOWWINDOW also covers launches whose STARTUPINFO requests hidden state.
         SetWindowPos(g_hwndPreview, HWND_TOP, 0, 0, 0, 0,
             SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetForegroundWindow(g_hwndPreview);
@@ -6611,7 +5413,7 @@ void CloseCalibrationWindow() {
     if (g_hwndPreview) InvalidateRect(g_hwndPreview, nullptr, FALSE);
 }
 
-// 隐藏预览窗口
+// Closing the editor leaves the process in its configured tray state.
 void HidePreviewWindow() {
     if (g_hwndPreview) {
         if (g_calibrationActive || g_bPixelPreviewVisible) {
@@ -6650,16 +5452,14 @@ void DrawColoredImageRegion(Graphics& graphics, Image* img, const RectF& destina
     graphics.DrawImage(img, destination, source, UnitPixel, &attributes);
 }
 
-// 应用颜色到准心
+// Commit the selected layer tint to both the overlay and editor preview.
 void ApplyColorToCrosshair() {
-    // 将当前颜色写回选中图层
     SyncSelectedLayerFromGlobals();
 
     if (g_hwndCrosshair) {
         RenderCrosshair();
     }
     
-    // 如果预览窗口打开，也刷新它
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, TRUE);
         UpdateWindow(g_hwndPreview);
@@ -6684,18 +5484,15 @@ bool ChooseCurrentCrosshairColor(HWND owner) {
     return true;
 }
 
-// 缓动函数 - EaseInOutCubic（三次方缓动）
-// 提供平滑的加速和减速效果
+// Symmetric cubic timing curve used by short, finite UI transitions.
 float EaseInOutCubic(float t) {
-    if (t < 0.5f) {
-        return 4.0f * t * t * t;  // 前半段加速
-    } else {
-        float f = (2.0f * t - 2.0f);
-        return 0.5f * f * f * f + 1.0f;  // 后半段减速
-    }
+    const float doubled = t * 2.0f;
+    if (doubled < 1.0f) return doubled * doubled * doubled * 0.5f;
+    const float shifted = doubled - 2.0f;
+    return shifted * shifted * shifted * 0.5f + 1.0f;
 }
 
-// 调整准心缩放
+// Relative adjustment adapters share the same validated absolute setters.
 void AdjustCrosshairScale(float delta) {
     ApplyScale(g_crosshairScale + delta);
 }
@@ -6901,7 +5698,7 @@ int DrawSliderControl(Graphics& graphics, int trackX, int trackY, int trackW, fl
     const int trackH = 4;
     const int r = trackH / 2;
     
-    // 轨道背景（圆角矩形）
+// Paint the rounded slider rail.
     GraphicsPath track;
     track.AddArc(trackX, trackY, r * 2, r * 2, 180, 90);
     track.AddArc(trackX + trackW - r * 2, trackY, r * 2, r * 2, 270, 90);
@@ -6997,7 +5794,7 @@ void DrawStepButton(Graphics& graphics, int id, const wchar_t* sign) {
     graphics.DrawString(sign, -1, &font, rf, &sf, &txt);
 }
 
-// 保存配置到INI文件
+// Persist the complete editor state as an INI snapshot.
 // 把当前图层与全局设置写入指定 INI 文件（includeGlobal=含可见/颜色/当前索引）
 static std::wstring ThemeColorValue(const Color& color) {
     return CrosshairPalette::Serialize(color);
@@ -7113,7 +5910,32 @@ static const CrosshairInfo* FindResourceInfo(const std::wstring& path, bool cust
 static std::wstring ResolveLayerResourcePath(const std::wstring& path, bool custom) {
     if (!path.empty() && fs::exists(path)) return path;
     const CrosshairInfo* info = FindResourceInfo(path, custom);
-    return info ? info->path : path;
+    if (info) return info->path;
+
+    // Keep existing presets usable after the bundled default assets were
+    // consolidated from five legacy names into the 普通 / 特殊 categories.
+    std::wstring filename = fs::path(path).filename().wstring();
+    auto indexedName = [&](const wchar_t* prefix, int offset, const wchar_t* target) -> std::wstring {
+        std::wstring opening = std::wstring(prefix) + L" (";
+        if (filename.rfind(opening, 0) != 0) return L"";
+        size_t end = filename.find(L')', opening.size());
+        if (end == std::wstring::npos) return L"";
+        int index = _wtoi(filename.substr(opening.size(), end - opening.size()).c_str());
+        return index > 0 ? std::wstring(target) + L" (" + std::to_wstring(index + offset) + L").png" : L"";
+    };
+
+    std::wstring mapped = indexedName(L"丁字", 0, L"普通");
+    if (mapped.empty()) mapped = indexedName(L"十字", 6, L"普通");
+    if (mapped.empty()) mapped = indexedName(L"圆点", 14, L"普通");
+    if (mapped.empty() && filename == L"战术小队M145.png") mapped = L"特殊 (1).png";
+    if (mapped.empty()) mapped = indexedName(L"指示圈", 1, L"特殊");
+    if (mapped.empty() && filename == L"指示圈.png") mapped = L"特殊 (8).png";
+    if (mapped.empty()) return path;
+
+    for (const auto& item : g_crosshairs) {
+        if (_wcsicmp(fs::path(item.path).filename().c_str(), mapped.c_str()) == 0) return item.path;
+    }
+    return path;
 }
 
 // 从指定 INI 文件读取图层（applyGlobal=同时恢复可见/颜色/当前索引）
@@ -7193,7 +6015,7 @@ void SaveConfig() {
     WriteLayersToFile(g_configPath, true);
 }
 
-// 从INI文件加载配置
+// Restore runtime state from the primary INI snapshot.
 void LoadConfig() {
     if (g_configPath.empty()) return;
 
@@ -7573,11 +6395,11 @@ bool IsCustomCrosshair(int index) {
     return index >= 0 && index < (int)g_crosshairs.size() && g_crosshairs[index].custom;
 }
 
-// 删除自定义准心
+// Remove a user-owned catalog entry and repair selection state.
 void DeleteCustomCrosshair(int index) {
     if (index < 0 || index >= g_crosshairs.size()) return;
     
-    // 检查是否是自定义准心
+// Only user-owned catalog items may be removed.
     if (!IsCustomCrosshair(index)) {
         MessageBox(g_hwndPreview,
             L"无法删除内置准心！\n\n只能删除自定义准心。",
@@ -7586,7 +6408,7 @@ void DeleteCustomCrosshair(int index) {
         return;
     }
     
-    // 确认删除
+// Require an explicit destructive-action confirmation.
     int result = MessageBox(g_hwndPreview,
         (L"确定要删除准心 \"" + g_crosshairs[index].name + L"\" 吗？\n\n此操作无法撤销。").c_str(),
         L"确认删除",
@@ -7596,22 +6418,22 @@ void DeleteCustomCrosshair(int index) {
         return;
     }
     
-    // 获取文件路径
+// Resolve the on-disk catalog path.
     std::wstring filePath = g_crosshairs[index].path;
     
-    // 如果当前正在使用这个准心，先切换到其他准心
+// Detach an active resource before deleting its file.
     if (g_currentIndex == index) {
-        // 切换到第一个准心（如果存在）
+// Select the first remaining resource when necessary.
         if (g_crosshairs.size() > 1) {
             int newIndex = (index == 0) ? 1 : 0;
             SetCrosshair(newIndex);
         } else {
-            // 如果只有一个准心，隐藏它
+// Clear the overlay when the final resource disappears.
             g_bVisible = false;
             ShowWindow(g_hwndCrosshair, SW_HIDE);
         }
     } else if (g_currentIndex > index) {
-        // 如果删除的准心在当前准心之前，需要调整索引
+// Preserve logical selection when an earlier entry is removed.
         g_currentIndex--;
     }
     
@@ -7619,7 +6441,7 @@ void DeleteCustomCrosshair(int index) {
     ReleasePreviewImage(filePath);
     ReleaseLibraryImage(filePath);
 
-    // 删除文件
+// Commit the requested filesystem removal.
     try {
         if (fs::exists(filePath)) {
             fs::remove(filePath);
@@ -7632,27 +6454,27 @@ void DeleteCustomCrosshair(int index) {
         return;
     }
     
-    // 重新加载准心列表
+// Rebuild catalog metadata after the filesystem mutation.
     g_crosshairs.clear();
     LoadCrosshairImages();
     
-    // 确保索引有效
+// Clamp the current selection after catalog changes.
     if (g_currentIndex >= g_crosshairs.size()) {
         g_currentIndex = 0;
     }
     
-    // 如果还有准心，设置当前准心
+// Move selection to a surviving catalog entry.
     if (!g_crosshairs.empty()) {
         SetCrosshair(g_currentIndex);
     }
     
-    // 刷新预览窗口
+// Invalidate the editor surface after the state change.
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, TRUE);
         UpdateWindow(g_hwndPreview);
     }
     
-    // 显示系统托盘通知
+// Publish the startup status through the tray icon.
     if (g_nid.hWnd) {
         g_nid.uFlags |= NIF_INFO;
         wcscpy_s(g_nid.szInfoTitle, L"删除成功");
@@ -7662,27 +6484,27 @@ void DeleteCustomCrosshair(int index) {
     }
 }
 
-// 显示删除菜单（使用Windows标准弹出菜单）
+// Open the native context action for a removable resource.
 void ShowDeleteMenu(HWND hwnd, int x, int y) {
     POINT pt = {x, y};
     
-    // 创建弹出菜单
+// Allocate the short-lived native context menu.
     HMENU hMenu = CreatePopupMenu();
     
-    // 添加删除选项
+// Expose the single supported resource action.
     AppendMenu(hMenu, MF_STRING, IDM_DELETE_CROSSHAIR, L"删除准心");
     
-    // 显示菜单
+// Anchor the native menu at the pointer position.
     SetForegroundWindow(hwnd);
     TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
     PostMessage(hwnd, WM_NULL, 0, 0);
     
-    // 清理
+    // The native menu is no longer needed after TrackPopupMenu returns.
     DestroyMenu(hMenu);
 }
 
-// 菜单窗口过程（虽然注册了但实际使用标准弹出菜单，保留以防将来需要）
+// Registered menu-class fallback; current menus are implemented elsewhere.
 LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    // 目前未使用，保留空实现
+// Compatibility stub for the registered fallback class.
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }

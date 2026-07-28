@@ -40,6 +40,7 @@ if(WIN32)
         gdi32
         comctl32
         comdlg32
+        winmm
         dwmapi
         shlwapi
     )
