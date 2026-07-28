@@ -841,10 +841,12 @@ void ShowLibraryWindow();
 void ShowPresetManagerWindow();
 
 bool g_interactiveRenderPending = false;
+bool g_pendingHighQualityRender = false;
 bool g_interactiveRenderTimerArmed = false;
 ULONGLONG g_lastInteractiveRender = 0;
 std::atomic<bool> g_interactiveRenderWorkerRunning(false);
 std::thread g_interactiveRenderThread;
+UINT_PTR g_interactiveRenderGeneration = 0;
 HDC g_crosshairSurfaceDC = nullptr;
 HBITMAP g_crosshairSurfaceBitmap = nullptr;
 HBITMAP g_crosshairSurfaceOriginal = nullptr;
@@ -905,34 +907,47 @@ void WaitForInteractiveRenderWorker() {
     g_interactiveRenderWorkerRunning = false;
 }
 
-void StartInteractiveRenderWorker() {
+void CancelInteractiveRenderQueue() {
+    if (g_hwndCrosshair) KillTimer(g_hwndCrosshair, TIMER_INTERACTIVE_RENDER);
+    g_interactiveRenderTimerArmed = false;
+    g_interactiveRenderPending = false;
+    g_pendingHighQualityRender = false;
+    WaitForInteractiveRenderWorker();
+    ++g_interactiveRenderGeneration;
+}
+
+void StartInteractiveRenderWorker(bool interactive) {
     if (g_interactiveRenderWorkerRunning) return;
     if (g_interactiveRenderThread.joinable()) g_interactiveRenderThread.join();
     std::vector<CrosshairLayer> layers = g_layers;
     int blendMode = g_blendMode;
     HWND notifyWindow = g_hwndCrosshair;
+    const UINT_PTR generation = ++g_interactiveRenderGeneration;
     g_interactiveRenderWorkerRunning = true;
-    g_interactiveRenderThread = std::thread([layers = std::move(layers), blendMode, notifyWindow]() {
-        RenderCrosshairSnapshot(layers, blendMode, true);
-        g_interactiveRenderWorkerRunning = false;
-        if (notifyWindow) PostMessage(notifyWindow, WM_INTERACTIVE_RENDER_COMPLETE, 0, 0);
+    g_interactiveRenderThread = std::thread([layers = std::move(layers), blendMode,
+        notifyWindow, interactive, generation]() {
+        RenderCrosshairSnapshot(layers, blendMode, interactive);
+        if (notifyWindow) PostMessage(notifyWindow, WM_INTERACTIVE_RENDER_COMPLETE,
+            (WPARAM)generation, 0);
     });
 }
 
 void RequestInteractiveRender(bool force = false) {
     if (!g_hwndCrosshair || (!g_bVisible && !g_calibrationActive)) return;
     const ULONGLONG frameInterval = 33;
+    g_interactiveRenderPending = true;
+    if (force) g_pendingHighQualityRender = true;
+
     if (force) {
         KillTimer(g_hwndCrosshair, TIMER_INTERACTIVE_RENDER);
         g_interactiveRenderTimerArmed = false;
+        if (g_interactiveRenderWorkerRunning) return;
         g_interactiveRenderPending = false;
-        WaitForInteractiveRenderWorker();
-        RenderCrosshair(false);
-        g_lastInteractiveRender = GetTickCount64();
-        InvalidateMainPreview();
+        g_pendingHighQualityRender = false;
+        StartInteractiveRenderWorker(false);
         return;
     }
-    g_interactiveRenderPending = true;
+    if (g_interactiveRenderWorkerRunning) return;
     if (g_interactiveRenderTimerArmed) return;
     ULONGLONG elapsed = GetTickCount64() - g_lastInteractiveRender;
     UINT delay = (UINT)(elapsed >= frameInterval ? 1 : frameInterval - elapsed);
@@ -1356,10 +1371,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_INTERACTIVE_RENDER_COMPLETE:
+            if ((UINT_PTR)wParam != g_interactiveRenderGeneration) return 0;
             WaitForInteractiveRenderWorker();
             g_lastInteractiveRender = GetTickCount64();
             InvalidateMainPreview();
-            if (g_interactiveRenderPending) RequestInteractiveRender(false);
+            if (g_interactiveRenderPending) {
+                if (g_pendingHighQualityRender) {
+                    g_interactiveRenderPending = false;
+                    g_pendingHighQualityRender = false;
+                    StartInteractiveRenderWorker(false);
+                } else {
+                    RequestInteractiveRender(false);
+                }
+            }
             return 0;
         
         case WM_TIMER: {
@@ -1368,8 +1392,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_interactiveRenderTimerArmed = false;
                 if (g_interactiveRenderPending) {
                     if (g_interactiveRenderWorkerRunning) return 0;
+                    const bool highQuality = g_pendingHighQualityRender;
                     g_interactiveRenderPending = false;
-                    StartInteractiveRenderWorker();
+                    g_pendingHighQualityRender = false;
+                    StartInteractiveRenderWorker(!highQuality);
                 }
             } else if (wParam == TIMER_KEEP_TOPMOST) {
                 // Reassert overlay ordering without activating the window.
@@ -2084,12 +2110,11 @@ float CompressionRenderFactor(float value, float uncompressedExtent) {
 
 // 用 UpdateLayeredWindow 渲染准心（每像素alpha，支持旋转/缩放/偏移）
 void RenderCrosshair() {
-    WaitForInteractiveRenderWorker();
     RenderCrosshair(false);
 }
 
 void RenderCrosshair(bool interactive) {
-    if (!interactive) WaitForInteractiveRenderWorker();
+    if (!interactive) CancelInteractiveRenderQueue();
     std::vector<CrosshairLayer> layers = g_layers;
     RenderCrosshairSnapshot(layers, g_blendMode, interactive);
     if (!interactive) InvalidatePixelPreviews();
@@ -2223,7 +2248,14 @@ void RenderCrosshairSnapshot(const std::vector<CrosshairLayer>& layers, int blen
                 Bitmap* projection = GetCompressionProjectionImage(
                     L.path, projectionSource, horizontalLine, verticalLine);
                 if (projection) drawImage = projection;
-            } else if (interactive) {
+            } else if (interactive ||
+                ((std::abs(renderHorizontal) * rotatedW <= 4.0f ||
+                  std::abs(renderVertical) * rotatedH <= 4.0f) &&
+                 std::max(iw, ih) > 1024)) {
+                // Near a fully compressed axis, bicubic filtering the original
+                // multi-megapixel source can take seconds for a result only a
+                // few pixels thick. The cached proxy preserves that visible
+                // result while keeping both preview and final-frame latency bounded.
                 drawImage = GetInteractiveImage(L.path, L.img);
                 usingInteractiveProxy = drawImage != L.img;
             }
@@ -5457,7 +5489,7 @@ void ApplyColorToCrosshair() {
     SyncSelectedLayerFromGlobals();
 
     if (g_hwndCrosshair) {
-        RenderCrosshair();
+        RequestInteractiveRender(true);
     }
     
     if (g_hwndPreview && g_bPreviewWindowVisible) {
@@ -5506,7 +5538,7 @@ void AdjustCrosshairOffset(int dx, int dy) {
 void ApplyScale(float v) {
     g_crosshairScale = std::round(std::max(SCALE_MIN, std::min(SCALE_MAX, v)) * 1000.0f) / 1000.0f;
     SyncSelectedLayerFromGlobals();
-    RenderCrosshair();
+    RequestInteractiveRender(true);
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, FALSE);
     }
@@ -5519,7 +5551,7 @@ void ApplyOffset(int x, int y) {
     g_offsetX = std::max(OFFSET_MIN, std::min(OFFSET_MAX, x));
     g_offsetY = std::max(OFFSET_MIN, std::min(OFFSET_MAX, y));
     SyncSelectedLayerFromGlobals();
-    if (!TryMoveSingleLayerSurface()) RenderCrosshair();
+    if (!TryMoveSingleLayerSurface()) RequestInteractiveRender(true);
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, FALSE);
     }
@@ -5531,7 +5563,7 @@ void ApplyOffset(int x, int y) {
 void ApplyRotation(float r) {
     g_crosshairRotation = std::round(std::max(ROT_MIN, std::min(ROT_MAX, r)) * 10.0f) / 10.0f;
     SyncSelectedLayerFromGlobals();
-    RenderCrosshair();
+    RequestInteractiveRender(true);
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, FALSE);
     }
@@ -5543,7 +5575,7 @@ void ApplyHorizontalCompression(float value) {
     g_horizontalCompression = std::round(
         std::max(COMPRESSION_MIN, std::min(COMPRESSION_MAX, value)) * 10.0f) / 10.0f;
     SyncSelectedLayerFromGlobals();
-    RenderCrosshair();
+    RequestInteractiveRender(true);
     if (g_hwndPreview && g_bPreviewWindowVisible) InvalidateRect(g_hwndPreview, nullptr, FALSE);
     UpdateEditControls();
     SaveConfig();
@@ -5553,7 +5585,7 @@ void ApplyVerticalCompression(float value) {
     g_verticalCompression = std::round(
         std::max(COMPRESSION_MIN, std::min(COMPRESSION_MAX, value)) * 10.0f) / 10.0f;
     SyncSelectedLayerFromGlobals();
-    RenderCrosshair();
+    RequestInteractiveRender(true);
     if (g_hwndPreview && g_bPreviewWindowVisible) InvalidateRect(g_hwndPreview, nullptr, FALSE);
     UpdateEditControls();
     SaveConfig();
@@ -5609,6 +5641,7 @@ void BuildRenderOrder(std::vector<int>& order) {
 // 从资源库追加一个新图层
 void AddLayerFromResource(int resIndex) {
     if (resIndex < 0 || resIndex >= (int)g_crosshairs.size()) return;
+    CancelInteractiveRenderQueue();
     CrosshairLayer L;
     L.name = g_crosshairs[resIndex].name;
     L.path = g_crosshairs[resIndex].path;
@@ -5637,6 +5670,7 @@ void AddLayerFromResource(int resIndex) {
 // 删除指定图层
 void RemoveLayerAt(int idx) {
     if (idx < 0 || idx >= (int)g_layers.size()) return;
+    CancelInteractiveRenderQueue();
     if (g_layers[idx].img) { delete g_layers[idx].img; g_layers[idx].img = nullptr; }
     g_layers.erase(g_layers.begin() + idx);
     if (g_selectedLayer >= (int)g_layers.size()) g_selectedLayer = (int)g_layers.size() - 1;
@@ -5651,7 +5685,7 @@ void RemoveLayerAt(int idx) {
 void ApplyOpacity(int v) {
     g_crosshairOpacity = std::max(OPACITY_MIN, std::min(OPACITY_MAX, v));
     SyncSelectedLayerFromGlobals();
-    RenderCrosshair();
+    RequestInteractiveRender(true);
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, FALSE);
     }
@@ -5663,7 +5697,7 @@ void ApplyOpacity(int v) {
 void ApplyLayer(int v) {
     g_crosshairLayer = std::max(LAYER_MIN, std::min(LAYER_MAX, v));
     SyncSelectedLayerFromGlobals();
-    RenderCrosshair();
+    RequestInteractiveRender(true);
     if (g_hwndPreview && g_bPreviewWindowVisible) {
         InvalidateRect(g_hwndPreview, nullptr, FALSE);
     }
@@ -5942,6 +5976,7 @@ static std::wstring ResolveLayerResourcePath(const std::wstring& path, bool cust
 // 返回是否成功读取到至少一个图层
 bool ReadLayersFromFile(const std::wstring& path, bool applyGlobal) {
     if (path.empty()) return false;
+    CancelInteractiveRenderQueue();
     if (applyGlobal) {
         int visible = GetPrivateProfileInt(L"Settings", L"Visible", 1, path.c_str());
         g_bVisible = (visible != 0);
@@ -6417,6 +6452,8 @@ void DeleteCustomCrosshair(int index) {
     if (result != IDYES) {
         return;
     }
+
+    CancelInteractiveRenderQueue();
     
 // Resolve the on-disk catalog path.
     std::wstring filePath = g_crosshairs[index].path;
