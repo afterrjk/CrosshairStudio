@@ -591,6 +591,8 @@ RECT g_calibrationWindowedRect = {};
 DWORD g_calibrationWindowedStyle = 0;
 int g_calibrationDraggingRow = -1;
 int g_calibrationLayerScroll = 0;
+bool g_calibrationCursorVisible = false;
+POINT g_calibrationCursorOffset = {};
 RECT g_fullscreenParameterPanel = {};
 RECT g_fullscreenLayerPanel = {};
 RECT g_fullscreenAddPanel = {};
@@ -775,6 +777,9 @@ bool HandleCalibrationMouseDown(HWND hwnd, int x, int y);
 bool HandleCalibrationMouseMove(HWND hwnd, int x, int y);
 bool HandleCalibrationMouseUp(HWND hwnd);
 bool HandleCalibrationMouseWheel(HWND hwnd, int delta);
+static RECT CalibrationCursorHudRect(const RECT& viewport);
+static void UpdateCalibrationCursor(HWND hwnd, int x, int y);
+static void ClearCalibrationCursor(HWND hwnd);
 bool HandleSettingsMouseDown(HWND hwnd, int x, int y);
 bool HandleSettingsMouseMove(HWND hwnd, int x);
 bool HandleSettingsMouseUp(HWND hwnd);
@@ -2530,6 +2535,39 @@ void DrawPixelAccurateCanvas(Graphics& graphics, const RECT& viewport, bool draw
         graphics.FillEllipse(&halo, RectF((REAL)viewCenterX - 3.5f, (REAL)viewCenterY - 3.5f, 7.0f, 7.0f));
         graphics.FillEllipse(&red, RectF((REAL)viewCenterX - 2.5f, (REAL)viewCenterY - 2.5f, 5.0f, 5.0f));
     }
+
+    POINT cursorScreen = {};
+    POINT cursorClient = {};
+    bool showCursorHud = false;
+    if (g_calibrationActive && g_activePanel == UI::PanelId::Calibration &&
+        g_hwndPreview && GetCursorPos(&cursorScreen)) {
+        cursorClient = cursorScreen;
+        showCursorHud = ScreenToClient(g_hwndPreview, &cursorClient) &&
+            PtIn(viewport, cursorClient.x, cursorClient.y);
+    }
+    if (showCursorHud) {
+        RECT hud = CalibrationCursorHudRect(viewport);
+        GraphicsPath badge;
+        UI::RoundedRect(badge, (REAL)hud.left, (REAL)hud.top,
+            (REAL)(hud.right - hud.left), (REAL)(hud.bottom - hud.top), 6.0f);
+        SolidBrush badgeFill(UI::ChromeColor(UI::SURFACE, 236));
+        Pen badgeBorder(UI::ChromeColor(UI::BORDER, 230), 1.0f);
+        graphics.FillPath(&badgeFill, &badge);
+        graphics.DrawPath(&badgeBorder, &badge);
+
+        const int offsetX = cursorClient.x - viewCenterX;
+        const int offsetY = cursorClient.y - viewCenterY;
+        const int screenX = screenW / 2 + offsetX;
+        const int screenY = screenH / 2 + offsetY;
+        wchar_t readout[96] = {};
+        swprintf(readout, _countof(readout),
+            L"中心偏移  X %+d  Y %+d px     屏幕像素  %d, %d",
+            offsetX, offsetY, screenX, screenY);
+        Font readoutFont(UI::FONT, 8, FontStyleBold);
+        SolidBrush readoutText(UI::TEXT);
+        graphics.DrawString(readout, -1, &readoutFont,
+            PointF((REAL)hud.left + 10, (REAL)hud.top + 7), &readoutText);
+    }
     graphics.Restore(clipState);
 }
 
@@ -3121,11 +3159,15 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
         case WM_MOUSEMOVE: {
-            UpdateInteractionHover(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            const int mouseX = GET_X_LPARAM(lParam);
+            const int mouseY = GET_Y_LPARAM(lParam);
+            UpdateInteractionHover(hwnd, mouseX, mouseY);
+            if (g_activePanel == UI::PanelId::Calibration)
+                UpdateCalibrationCursor(hwnd, mouseX, mouseY);
             if (g_activePanel == UI::PanelId::Settings && HandleSettingsMouseMove(
-                hwnd, GET_X_LPARAM(lParam))) return 0;
+                hwnd, mouseX)) return 0;
             if (g_activePanel == UI::PanelId::Calibration && HandleCalibrationMouseMove(
-                hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
+                hwnd, mouseX, mouseY)) return 0;
             if (g_draggingPreviewSplitter) {
                 RECT client = {};
                 GetClientRect(hwnd, &client);
@@ -3164,6 +3206,7 @@ LRESULT CALLBACK ModernMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         case WM_MOUSELEAVE:
             ClearInteractionHover(hwnd);
+            ClearCalibrationCursor(hwnd);
             return 0;
         case WM_TIMER:
             if (wParam == TIMER_SETTINGS_SCROLL) {
@@ -3509,6 +3552,40 @@ CalibrationLayout GetCalibrationLayout(HWND hwnd) {
     layout.plusX = layout.valueX + 64;
     for (int row = 0; row < 8; ++row) layout.rowY[row] = layout.parameterPanel.top + 76 + row * 54;
     return layout;
+}
+
+static RECT CalibrationCursorHudRect(const RECT& viewport) {
+    return {viewport.left + 8, viewport.bottom - 38,
+        std::min((int)viewport.right, (int)viewport.left + 356), viewport.bottom - 8};
+}
+
+static void UpdateCalibrationCursor(HWND hwnd, int x, int y) {
+    if (!g_calibrationActive || !hwnd || hwnd != g_hwndPreview) return;
+    CalibrationLayout layout = GetCalibrationLayout(hwnd);
+    const bool visible = PtIn(layout.viewport, x, y);
+    POINT offset = {};
+    if (visible) {
+        offset.x = x - (layout.viewport.left + (layout.viewport.right - layout.viewport.left) / 2);
+        offset.y = y - (layout.viewport.top + (layout.viewport.bottom - layout.viewport.top) / 2);
+    }
+    if (visible == g_calibrationCursorVisible &&
+        (!visible || (offset.x == g_calibrationCursorOffset.x &&
+            offset.y == g_calibrationCursorOffset.y))) return;
+
+    g_calibrationCursorVisible = visible;
+    g_calibrationCursorOffset = offset;
+    RECT hud = CalibrationCursorHudRect(layout.viewport);
+    InvalidateRect(hwnd, &hud, FALSE);
+    TRACKMOUSEEVENT tracking = {sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+    TrackMouseEvent(&tracking);
+}
+
+static void ClearCalibrationCursor(HWND hwnd) {
+    if (!g_calibrationCursorVisible || !hwnd || hwnd != g_hwndPreview) return;
+    CalibrationLayout layout = GetCalibrationLayout(hwnd);
+    g_calibrationCursorVisible = false;
+    RECT hud = CalibrationCursorHudRect(layout.viewport);
+    InvalidateRect(hwnd, &hud, FALSE);
 }
 
 std::wstring CalibrationParameterValue(int row) {
